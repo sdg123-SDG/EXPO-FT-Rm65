@@ -47,13 +47,18 @@ LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 
 
 def _stop_reply_accepted(reply):
+    """RM65 JSON success is the boolean field named ``set_arm_stop``.
+
+    A reply that only echoes ``command`` is not a confirmation.
+    """
     if not isinstance(reply, dict):
         return False
     if reply.get("status") in {"false", False, "error"}:
         return False
-    if reply.get("set_arm_stop") is False:
-        return False
-    return reply.get("set_arm_stop") is True or reply.get("command") == "set_arm_stop"
+    for name in ("arm_err", "sys_err"):
+        if name in reply and int(reply[name] or 0) != 0:
+            return False
+    return reply.get("set_arm_stop") is True
 
 
 def _gripper_reply_accepted(reply, command):
@@ -213,9 +218,11 @@ class RobotCore:
         image, wrist = self._images()
         state = self._state()
         with self.command_lock:
-            success = self.latch == "s"
-            done = self.latch in {"s", "f"}
-            if done:
+            device_fault = self.fault is not None
+            success = self.latch == "s" and not device_fault
+            labeled = self.latch in {"s", "f"} and not device_fault
+            done = labeled or device_fault
+            if labeled:
                 self._end_episode_unlocked("s" if success else "f")
                 self.latch = None
             motion_enabled = self._motion_enabled_unlocked()
@@ -236,6 +243,7 @@ class RobotCore:
             scene_adjusted=scene_adjusted,
             stop_confirmed=stop_confirmed,
             learner_released=learner_released,
+            device_fault=device_fault,
         )
         return header, pack_images(image, wrist)
 
@@ -285,7 +293,7 @@ class RobotCore:
 
     def revoke(self, reason):
         with self.command_lock:
-            if self.episode_closed and self.stop_requested and not self.drag:
+            if self.episode_closed and self.stop_confirmed and not self.drag:
                 return
         print(f"[agx] motion revoked: {reason}", flush=True)
         with self.command_lock:
@@ -358,8 +366,7 @@ class RobotCore:
         self.episode_closed = True
         self.clutch = False
         self.replan_hold = False
-        if self.latch is None:
-            self.latch = "f"
+        # A device or link fault is not a task failure. Leave latch unset.
         self._leave_drag_unlocked()
         self._request_controller_stop_unlocked()
 
@@ -584,6 +591,18 @@ class _Camera:
             pass
 
 
+def _handle_operator_key(robot, key):
+    """Keep the keyboard thread alive if drag-teach or a stop RPC raises."""
+    try:
+        robot.on_key(key)
+    except Exception as exc:
+        print(f"[agx] operator key failed: {exc}", flush=True)
+        try:
+            robot.revoke(f"operator key failed: {exc}")
+        except Exception as revoke_exc:
+            print(f"[agx] revoke after operator key failed: {revoke_exc}", flush=True)
+
+
 def _keyboard(robot):
     if not sys.stdin.isatty():
         return
@@ -603,7 +622,7 @@ def _keyboard(robot):
                 print("[agx] quit", flush=True)
                 robot.close()
                 os._exit(0)
-            robot.on_key(key)
+            _handle_operator_key(robot, key)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, original)
 
@@ -685,7 +704,7 @@ def _serve_connection(robot, conn, peer, accepted):
         if op == "ping":
             send_frame(conn, {"status": "success", "prompt": PROMPT, "image_size": IMAGE_SIZE})
         elif op == "operator":
-            robot.on_key(str(header["key"]))
+            _handle_operator_key(robot, str(header["key"]))
             send_frame(conn, {"status": "success"})
         elif op == "reset":
             obs_header, images = robot.reset()

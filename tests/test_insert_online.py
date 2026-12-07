@@ -206,7 +206,7 @@ def test_zero_target_does_not_move():
         assert np.allclose(refused["action"][:6], first["state"][:6])
         send_frame(sock, {"op": "observe"})
         failed, _ = recv_frame(sock)
-        assert failed["done"] is True and failed["success"] is False
+        assert failed["done"] is True and failed["success"] is False and failed["device_fault"] is True
         send_frame(sock, {"op": "close"})
         recv_frame(sock)
         sock.close()
@@ -361,6 +361,49 @@ def test_stop_and_gripper_must_be_accepted():
     assert gripper.link.sent == []
 
 
+def test_faults_are_not_task_failures_and_keys_survive():
+    from agx_robot import RobotCore, _handle_operator_key, _stop_reply_accepted
+
+    assert _stop_reply_accepted({"command": "set_arm_stop"}) is False
+    assert _stop_reply_accepted({"command": "set_arm_stop", "set_arm_stop": True}) is True
+    assert _stop_reply_accepted({"set_arm_stop": True, "arm_err": 1}) is False
+    trainer = (ROOT / "train_insert_real.py").read_text(encoding="utf-8")
+    assert "sink._transitions.clear()" in trainer
+
+    robot = RobotCore(dry=True)
+    robot._fault_unlocked("link lost")
+    assert robot.latch is None
+    header, _ = robot.observe()
+    assert header["device_fault"] is True and header["done"] is True and header["success"] is False
+
+    class Boom(RobotCore):
+        def _toggle_drag(self):
+            raise RuntimeError("drag teach failed")
+
+    boom = Boom(dry=True)
+    _handle_operator_key(boom, "t")
+    _handle_operator_key(boom, "g")
+    assert boom.fault and boom.latch is None and boom.episode_closed
+
+    class Link:
+        def __init__(self):
+            self.stops = 0
+
+        def rpc(self, payload, timeout_s=1.0):
+            if payload["command"] == "set_arm_stop":
+                self.stops += 1
+                return {"command": "set_arm_stop", "set_arm_stop": True}
+            return {"command": payload["command"]}
+
+    arm = RobotCore(dry=False)
+    arm.link = Link()
+    arm.episode_closed = True
+    arm.stop_requested = True
+    arm.stop_confirmed = False
+    arm.revoke("again")
+    assert arm.stop_confirmed is True and arm.link.stops == 1
+
+
 def test_learner_wait_is_not_a_disconnect():
     port = 18193
     env = os.environ.copy()
@@ -506,6 +549,7 @@ if __name__ == "__main__":
     test_label_exits_drag_and_disconnect_revokes()
     test_continuity_reaches_every_sampler_rule()
     test_stop_and_gripper_must_be_accepted()
+    test_faults_are_not_task_failures_and_keys_survive()
     test_learner_wait_is_not_a_disconnect()
     test_idle_link_revokes_motion()
     print("insert online checks passed")

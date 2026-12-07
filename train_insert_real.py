@@ -609,7 +609,13 @@ def main(_):
         if done:
             # Reset starts now; the updates below run while the robot homes.
             pending_reset = reset_executor.submit(env.reset)
-            sink.flush_transitions()
+            device_fault = is_insert and bool(getattr(env.client, "device_fault", False))
+            if device_fault:
+                # Link and controller faults are not task failures. Drop the episode.
+                sink._transitions.clear()
+                logging.warning("device fault; this episode was not inserted into the replay")
+            else:
+                sink.flush_transitions()
             with buffer_lock:
                 batch_processor.on_episode_done(success)
             last_control_start = None

@@ -421,23 +421,32 @@ def patch_release_and_scene(path: Path) -> None:
     if duplicate in text:
         path.write_text(text.replace(duplicate, single, 1), encoding="utf-8")
         print("[patch] env cache motion_enabled deduped")
-    _replace(
-        path,
-        "        self.motion_enabled = True  # insert-real-hook\n",
-        "        self.motion_enabled = True  # insert-real-hook\n"
-        "        self.scene_adjusted = False  # insert-real-hook\n",
-        "env scene adjusted flag",
-    )
-    _replace(
-        path,
-        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
-        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n",
-        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
-        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+    text = path.read_text(encoding="utf-8")
+    scene_init = "        self.scene_adjusted = False  # insert-real-hook\n"
+    fault_init = "        self.device_fault = False  # insert-real-hook\n"
+    if fault_init in text:
+        print("[patch] env device fault flag already applied")
+    elif scene_init not in text:
+        raise SystemExit("[patch] env device fault flag anchor missing")
+    else:
+        path.write_text(text.replace(scene_init, scene_init + fault_init, 1), encoding="utf-8")
+        print("[patch] env device fault flag applied")
+    text = path.read_text(encoding="utf-8")
+    scene_cache = (
         "        if \"scene_adjusted\" in response:  # insert-real-hook\n"
-        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n",
-        "env cache scene adjusted",
+        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n"
     )
+    fault_cache = (
+        "        if \"device_fault\" in response:  # insert-real-hook\n"
+        "            self.device_fault = bool(response[\"device_fault\"])\n"
+    )
+    if fault_cache in text:
+        print("[patch] env cache device fault already applied")
+    elif scene_cache not in text:
+        raise SystemExit("[patch] env cache device fault anchor missing")
+    else:
+        path.write_text(text.replace(scene_cache, scene_cache + fault_cache, 1), encoding="utf-8")
+        print("[patch] env cache device fault applied")
     _replace(
         path,
         "        return np.asarray(response[\"frame\"])\n\n\nclass EnvClientWrapper:\n",

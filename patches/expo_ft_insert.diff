@@ -252,17 +252,18 @@
              actor_info = {**actor_info, **r_actor_info, **temp_info}
  
 --- expo_ft/env/env_client.py.pre_insert	2026-12-07 03:17:18.087871845 +0000
-+++ expo_ft/env/env_client.py	2026-12-07 04:03:29.730941261 +0000
-@@ -38,6 +38,8 @@
++++ expo_ft/env/env_client.py	2026-12-07 04:56:47.794387867 +0000
+@@ -38,6 +38,9 @@
          # Termination/detection piggybacked on the last get_observation() response,
          # consumed by get_info_for_step() so it needs no separate round-trip.
          self._last_info = None
 +        self.motion_enabled = True  # insert-real-hook
 +        self.scene_adjusted = False  # insert-real-hook
++        self.device_fault = False  # insert-real-hook
          # The accept server runs in a background thread and hands each incoming
          # connection to the calling loop via this condition/slot.
          self._server = None
-@@ -122,9 +124,10 @@
+@@ -122,9 +125,10 @@
                  pass
              self._server = None
  
@@ -275,7 +276,7 @@
              try:
                  conn = self._get_connection()
                  conn.send(self._packer.pack({"operation": operation, **request}))
-@@ -140,7 +143,7 @@
+@@ -140,7 +144,7 @@
              except _RETRY_EXC as e:
                  last_exc = e
                  self._close_connection()
@@ -284,7 +285,7 @@
                      logging.debug(
                          "EnvClient %s connection dropped (attempt %s), re-accepting...",
                          operation, attempt + 1,
-@@ -168,9 +171,11 @@
+@@ -168,9 +172,11 @@
          response = self._call_operation("reset", {"env_id": env_id})
          return response["observation"], response["done"]
  
@@ -298,7 +299,7 @@
          real_action = np.array(response.get("action", action))
          action_type = response.get("action_type", "policy")
          return real_action, action_type
-@@ -180,6 +185,10 @@
+@@ -180,6 +186,12 @@
          response = self._call_operation("get_observation", {"env_id": env_id})
          # Termination/detection is piggybacked on the obs response (server computes it on
          # the same frame). Cache it so get_info_for_step needs no separate round-trip.
@@ -306,10 +307,12 @@
 +            self.motion_enabled = bool(response["motion_enabled"])
 +        if "scene_adjusted" in response:  # insert-real-hook
 +            self.scene_adjusted = bool(response["scene_adjusted"])
++        if "device_fault" in response:  # insert-real-hook
++            self.device_fault = bool(response["device_fault"])
          if "done" in response:
              self._last_info = (
                  response["done"], response["success"],
-@@ -204,6 +213,15 @@
+@@ -204,6 +216,15 @@
          response = self._call_operation("render", {"env_id": env_id})
          return np.asarray(response["frame"])
  
@@ -325,7 +328,7 @@
  
  class EnvClientWrapper:
      """Gym-like interface around EnvClient."""
-@@ -216,6 +234,7 @@
+@@ -216,6 +237,7 @@
          self.client = EnvClient(host=host, port=port)
          self.env_id, self.task_description = self.client.create_env(env_creation_request)
          self.env_creation_request = env_creation_request
@@ -333,7 +336,7 @@
  
      def _call(self, op_name: str, thunk):
          """Run an op; if the server returns an error, recreate env + reset, then retry."""
-@@ -250,9 +269,12 @@
+@@ -250,9 +272,12 @@
          observation, _ = self._call("reset", lambda: self.client.reset(self.env_id))
          return observation
  

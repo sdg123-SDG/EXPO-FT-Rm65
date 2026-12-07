@@ -128,6 +128,7 @@ def handle(request, arm):
             mask=float(header["mask"]),
             motion_enabled=bool(header.get("motion_enabled", False)),
             scene_adjusted=bool(header.get("scene_adjusted", False)),
+            device_fault=bool(header.get("device_fault", False)),
         )
         if op == "get_observation":
             body["observation"] = _observation(header, payload)
