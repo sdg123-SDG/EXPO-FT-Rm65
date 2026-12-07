@@ -60,5 +60,7 @@ def load_insert_demos(path, prompt=PROMPT, num_data=0):
                 dones=done,
                 rewards=float(done),
                 masks=float(not done),
+                is_expert=True,
+                is_hil=False,
             ))
     return data

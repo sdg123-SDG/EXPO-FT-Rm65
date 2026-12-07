@@ -11,6 +11,7 @@ export WANDB_MODE=offline
 export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$ROOT:$E${PYTHONPATH:+:$PYTHONPATH}"
 cd "$E"
+"$D/.venv/bin/python" "$ROOT/patches/apply_expo_ft_insert.py"
 exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --config_task="$ROOT/configs/insert_real.py" \
   --dataset_path="$D/data/hf_lerobot/local/insert_gripper_direction" \
@@ -32,6 +33,7 @@ exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --offline_ratio=0 \
   --batch_size=64 \
   --utd_ratio=20 \
+  --critic_sampling=stratified \
   --checkpoint_model \
   --checkpoint_buffer \
   --checkpoint_interval=2000 \

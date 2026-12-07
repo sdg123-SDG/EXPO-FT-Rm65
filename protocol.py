@@ -18,9 +18,26 @@ AGX_PORT = 18112
 LEARNER_PORT = 18120
 LEARNER_HOST = "127.0.0.1"
 ROBOT_HOST = "127.0.0.1"
+# policy: execute one absolute joint target. human: a drag-teach sample.
+# hold: keep the measured pose. A missing or zero action is hold, never joint zero.
+CONTROL_POLICY = "policy"
+CONTROL_HUMAN = "human"
+CONTROL_HOLD = "hold"
+STEP_TIMEOUT_S = 5.0
 
-# Dataset check: movej payload/1000 matches robot.csv joint_*_deg.
-# Both are stored as radians. Do not apply a second axis-sign flip.
+# RM65-B MJCF ranges checked by preview_target before a transport command.
+# Same radian frame as the Insert dataset. Do not apply a second axis-sign flip.
+JOINT_LIMIT_RAD = np.array(
+    [
+        [-3.106686, 3.106686],
+        [-2.268928, 2.268928],
+        [-2.356194, 2.356194],
+        [-3.106686, 3.106686],
+        [-2.234021, 2.234021],
+        [-6.283185, 6.283185],
+    ],
+    dtype=np.float64,
+)
 
 
 def radians_from_degrees(degrees):
@@ -37,12 +54,26 @@ def degrees_from_radians(radians):
     return np.rad2deg(values)
 
 
+def joints_inside_limits(radians):
+    values = np.asarray(radians, dtype=np.float64).reshape(6)
+    if not np.isfinite(values).all():
+        return False
+    low = JOINT_LIMIT_RAD[:, 0] - 1e-5
+    high = JOINT_LIMIT_RAD[:, 1] + 1e-5
+    return bool(np.all(values >= low) and np.all(values <= high))
+
+
 def clip_joint_command(current_deg, target_rad, max_step_deg=MAX_JOINT_STEP_DEG):
-    """Step at most max_step_deg from the measured joints toward the policy target."""
+    """Step at most max_step_deg, and refuse a result outside the RM65 joint ranges."""
     current = np.asarray(current_deg, dtype=np.float64).reshape(6)
     target = degrees_from_radians(target_rad)
+    if np.max(np.abs(target)) < 1e-8:
+        raise ValueError("refusing an all-zero joint target; use HOLD")
     delta = np.clip(target - current, -float(max_step_deg), float(max_step_deg))
-    return current + delta
+    commanded = current + delta
+    if not joints_inside_limits(np.deg2rad(commanded)):
+        raise ValueError("clipped joint command exceeds RM65 joint limits")
+    return commanded
 
 
 def gripper_intent(value):

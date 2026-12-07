@@ -59,6 +59,13 @@ flags.DEFINE_boolean("checkpoint_model", False, "Save agent checkpoint during tr
 flags.DEFINE_integer("checkpoint_interval", 0, "Save agent checkpoint every N steps. When 0 and checkpoint_model=True, no interval saving (save at end only).")
 flags.DEFINE_boolean("checkpoint_buffer", False, "Save agent replay buffer on evaluation.")
 flags.DEFINE_integer("utd_ratio", 20, "Update to data ratio.")
+flags.DEFINE_enum(
+    "critic_sampling",
+    "stratified",
+    ["uniform", "stratified"],
+    "Critic sampling. uniform keeps the original EXPO sampler; "
+    "stratified draws 16 windows from each of the four Insert classes.",
+)
 flags.DEFINE_integer("keep_period", None, "Keep checkpoints every N steps.")
 flags.DEFINE_boolean("overwrite", False, "Overwrite existing checkpoint directory.")
 flags.DEFINE_boolean("resume", False, "Resume training from checkpoint.")
@@ -192,7 +199,14 @@ def main(_):
     offline_replay_buffer = create_replay_buffer(**rb_args)
 
     actor_success_only = getattr(FLAGS.config, "actor_success_only", False)
-    batch_processor = BatchProcessor(
+    if FLAGS.critic_sampling == "stratified":
+        if FLAGS.offline_ratio != 0.0 or use_dagger_hil_sampling:
+            raise ValueError("stratified critic sampling requires offline_ratio 0 and the EXPO learner")
+        from stratified_batch import StratifiedBatchProcessor
+        processor_cls = StratifiedBatchProcessor
+    else:
+        processor_cls = BatchProcessor
+    batch_processor = processor_cls(
         replay_buffer=replay_buffer,
         offline_replay_buffer=offline_replay_buffer,
         data_sharding=data_sharding,
@@ -278,14 +292,19 @@ def main(_):
             # First iteration per mode warms up the compiled path.
             for iteration in range(profile_steps + 1):
                 t0 = time.perf_counter()
-                batch, actor_batch, combine_rng = batch_processor.next_batch(combine_rng)
+                fetched = batch_processor.next_batch(combine_rng)
+                if len(fetched) == 3:
+                    fetched = (*fetched, None)
+                batch, actor_batch, combine_rng, edit_batch = fetched
                 jax.block_until_ready((batch, actor_batch))
                 t1 = time.perf_counter()
                 get_batch_info(batch)
                 t2 = time.perf_counter()
                 learner = agent.replace(_infer_cache=None, rng=jax.device_put(agent.rng, replicated_sharding))
                 if mode == "baseline":
-                    agent, info = jax.block_until_ready(learner.update(learner, batch, FLAGS.utd_ratio, actor_batch))
+                    agent, info = jax.block_until_ready(
+                        learner.update(learner, batch, FLAGS.utd_ratio, actor_batch, edit_batch)
+                    )
                     logging.info("PROFILE %s iteration=%d fetch=%.3fs stats=%.3fs learner=%.3fs",
                                  mode, iteration, t1-t0, t2-t1, time.perf_counter()-t2)
                 else:
@@ -294,7 +313,9 @@ def main(_):
                     critic_agent, last_batch, critic_info = critic_result
                     vla_agent, actor_info = jax.block_until_ready(vla_stage(learner, critic_agent, last_batch, actor_batch))
                     t4 = time.perf_counter()
-                    agent, info = jax.block_until_ready(edit_stage(learner, vla_agent, last_batch, actor_info, critic_info))
+                    agent, info = jax.block_until_ready(
+                        edit_stage(learner, vla_agent, last_batch, actor_info, critic_info, edit_batch)
+                    )
                     t5 = time.perf_counter()
                     agent = jax.block_until_ready(agent.cache_infer_params())
                     logging.info(
@@ -302,7 +323,7 @@ def main(_):
                         mode, iteration, t1-t0, t2-t1, t3-t2, t4-t3, t5-t4, time.perf_counter()-t5,
                     )
                     del critic_result, critic_agent, last_batch, critic_info, vla_agent, actor_info
-                del batch, actor_batch
+                del batch, actor_batch, edit_batch
         checkpoint_manager.close()
         return
 
@@ -325,6 +346,9 @@ def main(_):
         logging.info("Reusing the simulator reset at the saved episode boundary")
     else:
         env.reset()
+    if FLAGS.config_task.env_type == "insert_real":
+        # A lost step reply must not be sent to the arm a second time.
+        env.retry_motion = False
     logging.info(f"Created training environment {env.env_id}")
 
     episode_log = EpisodeState()
@@ -361,7 +385,10 @@ def main(_):
 
     def _fetch(rng):
         with buffer_lock:
-            return batch_processor.next_batch(rng)
+            result = batch_processor.next_batch(rng)
+        if len(result) == 3:
+            result = (*result, None)
+        return result
 
     def run_agent_updates(num_updates: int, metrics: dict):
         nonlocal agent, combine_rng, pending_batch, updates_completed
@@ -374,20 +401,22 @@ def main(_):
             if FLAGS.prefetch_update_batches:
                 if pending_batch is None:
                     pending_batch = prefetch_pool.submit(_fetch, combine_rng)
-                batch, actor_batch, combine_rng = pending_batch.result()
+                batch, actor_batch, combine_rng, edit_batch = pending_batch.result()
                 pending_batch = prefetch_pool.submit(_fetch, combine_rng)
             else:
-                batch, actor_batch, combine_rng = _fetch(combine_rng)
+                batch, actor_batch, combine_rng, edit_batch = _fetch(combine_rng)
             metrics["batch_info"] = get_batch_info(batch)
             agent = agent.replace(rng=jax.device_put(agent.rng, replicated_sharding))
-            agent, update_info = agent.update(agent, batch, FLAGS.utd_ratio, actor_batch)
+            agent, update_info = agent.update(
+                agent, batch, FLAGS.utd_ratio, actor_batch, edit_batch,
+            )
             updates_completed += 1
             if is_libero90:
                 logging.info("EXPO update actor_step=%d %s", int(agent.actor_train_state.step),
                              {k: float(v) for k, v in update_info.items() if k in
                               ("actor_loss", "critic_loss", "temperature", "entropy", "actor_grad_norm")})
             training_log.record_update_time(time.time() - update_start, metrics)
-            del batch, actor_batch
+            del batch, actor_batch, edit_batch
             for k, v in update_info.items():
                 metrics[f"training/{k}"] = v
 
@@ -402,8 +431,8 @@ def main(_):
     dt = 1.0 / FLAGS.config_task.control_hz
     done = False
     last_control_start = time.time()
-    if not resume_live_sim:
-        env.step(FLAGS.config_task.example_action.squeeze().tolist())
+    # example_action is six zeros plus an open gripper. On RM65 those zeros are
+    # absolute joint targets, so the old LIBERO warmup step is not sent.
     action_plan = deque()
     action_type = "policy"
     episodes_since_update = 0
@@ -431,9 +460,20 @@ def main(_):
         # Start the next chunk's inference once exactly `delay` actions remain in the plan.
         sampler.launch(agent, observation, len(action_plan), action_type)
 
+        is_insert = FLAGS.config_task.env_type == "insert_real"
+        motion_enabled = bool(getattr(env.client, "motion_enabled", True)) if is_insert else True
+
         with timer.context("plan"):
-            # Skip model inference while human is controlling.
-            if not action_plan and action_type != "human" and not (done and is_libero90):
+            # Hold, pause and drag-teach do not request a new chunk.
+            # After a human step, action_type stays "human" for one cycle so the
+            # arm holds, a fresh observation is taken, and only then is a chunk planned.
+            need_plan = (
+                not action_plan
+                and action_type != "human"
+                and not (done and is_libero90)
+                and motion_enabled
+            )
+            if need_plan:
                 sample_start = time.time()
                 action_chunk, agent, sample_info = sampler.sample(agent, observation, step_metrics)
                 episode_log.sample_info_history.append(sample_info)
@@ -474,13 +514,33 @@ def main(_):
             if sleep_left > 0:
                 time.sleep(sleep_left)
 
-        has_action = bool(action_plan)
-        action = action_plan.popleft() if has_action else np.zeros_like(example_action.squeeze())
+        send_policy = bool(action_plan) and action_type != "human" and motion_enabled and not (done and is_libero90)
 
         with timer.context("act"):
             if done and is_libero90:
-                real_action = action
+                real_action = np.asarray(action_plan[0] if action_plan else observation["state"], dtype=np.float64)
+            elif send_policy:
+                action = action_plan.popleft()
+                last_control_start = time.time()
+                try:
+                    if is_insert:
+                        real_action, action_type = env.step(np.asarray(action).tolist(), mode="policy")
+                    else:
+                        real_action, action_type = env.step(np.asarray(action).tolist())
+                except RuntimeError:
+                    logging.exception("step failed; the command is not sent again")
+                    raise
+            elif is_insert:
+                action_plan.clear()
+                sampler.on_human_takeover()
+                last_control_start = time.time()
+                try:
+                    real_action, action_type = env.step([], mode="hold")
+                except RuntimeError:
+                    logging.exception("hold failed; not retrying a motion")
+                    raise
             else:
+                action = np.zeros_like(example_action.squeeze())
                 last_control_start = time.time()
                 real_action, action_type = env.step(action.tolist())
 
@@ -490,16 +550,17 @@ def main(_):
         timer.tick("post_step")
         episode_log.record_step(observation, len(action_plan), action_type, real_action, reward)
 
-        # A human override discards the plan and any in-flight inference.
-        if action_type == "human":
+        # A human override or a hold discards the plan and any in-flight inference.
+        if action_type in {"human", "hold"}:
             action_plan.clear()
             sampler.on_human_takeover()
 
-        if (has_action or action_type == "human") and not done:
+        if action_type in {"policy", "human"} and not done and (is_insert or send_policy or action_type == "human"):
             transition = dict(
                 observations=observation,
                 actions=real_action,
                 is_hil=(action_type == "human"),
+                is_expert=False,
             )
             # Queued only; the buffer insert happens before the next update or at episode end.
             sink.record_transition(i, transition)

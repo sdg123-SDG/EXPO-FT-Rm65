@@ -5,13 +5,20 @@
 学习者在服务器上，沿用 EXPO-FT 官方的环境协议和本仓库 LIBERO 在线训练的回合协议：
 
 - 学习者监听，rollout 拨入。
-- 每拍执行动作可以是 `policy` 或 `human`。`human` 会丢掉还没执行的 action chunk。
+- 每拍只有三种控制：`policy`（绝对关节目标）、`human`（拖动示教）、`hold`（停在当前姿态）。空动作和六维零向量都不是关节目标。
+- 拖动示教松开后先保持当前位置，下一拍才允许新的 action chunk。
+- `s` 或 `f` 立刻取消策略运动，直到下一次 reset。
+- Critic 在四类有效 8 步窗口都出现之后，每个 minibatch 各抽 16 条，并独立重复 20 次。某一类还是空的时候，这一轮退回原来的均匀采样。VLA 仍只从成功轨迹抽 64 条；Edit 另抽 64 条均匀样本。`--critic_sampling=uniform` 保留原来的采样。对应的 EXPO-FT 改动在 `patches/expo_ft_insert.diff`，训练脚本启动前会打上这些补丁。
 - 回合结束时奖励为 1（成功）或 0（失败），然后按回合更新。
 - 超参数与 LIBERO task 1 的在线脚本一致：seed 7，replan 8，每回合 3 次更新，batch 64，UTD 20，`offline_ratio=0`。
 - 初始策略是 Insert π0.5 50k：`expo_pi05_insert_gripper_direction_lora` 的 step 50000。
 - 动作是 6 个关节目标（弧度，与 `robot.csv` 的角度同一坐标系）加夹爪意图。`+1` 闭合，`-1` 张开。控制频率 10 Hz。单拍关节变化限制为 8 度。
 
-人工接管用控制器拖动示教（`start_drag_teach` / `stop_drag_teach`），不用 PICO 遥操。示教期间记录实测关节，`action_type=human`。
+人工接管用控制器拖动示教（`start_drag_teach` / `stop_drag_teach`），不用 PICO 遥操。示教动作是这一拍结束时的实测关节，不是这一拍开始时的状态，因此不会把“停在原地”写成示范。策略动作仍是限幅后下发的关节目标。
+
+关节绝对范围用的是 RM65-B 模型里 `preview_target` 同一组限位。单拍仍然最多 8 度。控制器通信由同一把锁串行。断线、相机过期、反馈异常或控制器报错会结束当前回合并保持，不会把同一条运动指令再发一次。
+
+AGX 可以监听局域网地址，但非本机连接必须带相同的 `INSERT_ARM_TOKEN`。现场急停保持可用。44 条示教没有单独的成败标注，它们是 50k SFT 用的示范；加载时最后一帧奖励为 1，并标成 `is_expert`。前 10 个回合结束时还不更新，第一次更新在第 11 个回合结束。
 
 图像和轨迹只进入服务器上的 replay。操作电脑只保留一条 SSH 转发，不写文件。
 
@@ -21,6 +28,7 @@
 
 ```bash
 cd /home/agx/insert-real-online
+export INSERT_ARM_TOKEN=一组只在现场使用的口令
 python agx_robot.py --addr 192.168.1.18:8080
 ```
 
@@ -43,6 +51,7 @@ bash /root/disk/Residual-RL/Insert/real-online/scripts/train_online_insert.sh
 ```bash
 cd /root/disk/Residual-RL/Insert/real-online
 export PYTHONPATH="$PWD:/root/disk/Residual-RL/EXPO-FT-libero90-task1/expo-ft"
+export INSERT_ARM_TOKEN=与AGX相同的口令
 /root/disk/Residual-RL/EXPO-FT-libero90-task1/.venv/bin/python insert_rollout.py
 ```
 
@@ -52,7 +61,7 @@ AGX 那个终端需要是交互终端（`ssh -t`）。
 
 - `r`：场景摆好后开始本回合，并允许策略运动。
 - `g`：暂停或恢复策略。暂停时机械臂停在当前位置。
-- `t`：进入或退出拖动示教。
+- `t`：进入或退出拖动示教。退出后先保持，下一条策略指令不会立刻执行。
 - `o` / `c`：张开或闭合夹爪。
 - `s` / `f`：本回合成功或失败。学习者据此写奖励并开始更新。
 - `q`：退出 AGX 端。

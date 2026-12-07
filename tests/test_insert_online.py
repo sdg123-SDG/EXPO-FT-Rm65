@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from load_insert_demos import load_insert_demos
+from experience_classes import CLASS_ORDER, draw_stratified, valid_window_starts
 from protocol import clip_joint_command, pack_images, pad_square, recv_frame, send_frame, unpack_images
 
 DATASET = Path("/root/disk/Residual-RL/EXPO-FT-libero90-task1/data/hf_lerobot/local/insert_gripper_direction")
@@ -41,6 +42,19 @@ def test_joint_frame_matches_dataset():
     # A target inside the step limit is sent unchanged, in the dataset degree frame.
     near = clip_joint_command(current, np.deg2rad(current + 1.0), max_step_deg=8)
     assert np.allclose(near, current + 1.0)
+    try:
+        clip_joint_command(np.zeros(6), np.zeros(6), max_step_deg=8)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("an all-zero joint target must be refused")
+    near_limit = np.array([0.0, 129.0, 0.0, 0.0, 0.0, 0.0])
+    try:
+        clip_joint_command(near_limit, np.deg2rad(near_limit + np.array([0.0, 20.0, 0.0, 0.0, 0.0, 0.0])))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a command past the RM65 joint range must be refused")
 
 
 def test_pad_and_images():
@@ -61,6 +75,8 @@ def test_one_episode():
     assert data[0]["observations"]["state"].shape == (7,)
     assert data[0]["observations"]["prompt"] == "insert the part"
     assert data[0]["observations"]["image"].shape == (224, 224, 3)
+    assert data[0]["is_expert"] is True and data[0]["is_hil"] is False
+    assert all(row["is_expert"] is True for row in data)
 
 
 def test_dry_robot_roundtrip():
@@ -74,13 +90,13 @@ def test_dry_robot_roundtrip():
         send_frame(sock, {"op": "reset"})
         header, payload = recv_frame(sock)
         assert header["done"] is False and len(payload) == 224 * 224 * 3 * 2
-        send_frame(sock, {"op": "step", "action": [0.1, -0.2, 0.3, 0.0, -0.4, 0.2, 1.0]})
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.1, -0.2, 0.3, 0.0, -0.4, 0.2, 1.0]})
         stepped, _ = recv_frame(sock)
         assert stepped["action_type"] == "policy"
         assert abs(stepped["action"][6] - 1.0) < 1e-6
         send_frame(sock, {"op": "operator", "key": "t"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "action": [0, 0, 0, 0, 0, 0, -1]})
+        send_frame(sock, {"op": "step", "mode": "hold"})
         human, _ = recv_frame(sock)
         assert human["action_type"] == "human"
         send_frame(sock, {"op": "operator", "key": "s"})
@@ -94,6 +110,138 @@ def test_dry_robot_roundtrip():
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_no_startup_zero_command():
+    text = (ROOT / "train_insert_real.py").read_text(encoding="utf-8")
+    assert "example_action.squeeze().tolist()" not in text
+    assert 'mode="hold"' in text
+    assert 'mode="policy"' in text
+
+
+def test_hold_pause_teach_and_label():
+    port = 18197
+    process = subprocess.Popen(
+        [str(PYTHON), str(ROOT / "agx_robot.py"), "--dry-robot", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+    )
+    try:
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        moved, _ = recv_frame(sock)
+        assert moved["action_type"] == "policy"
+        held_at = moved["action"][:6]
+        started = time.perf_counter()
+        send_frame(sock, {"op": "step", "mode": "hold", "action": [0, 0, 0, 0, 0, 0, 0]})
+        held, _ = recv_frame(sock)
+        assert held["action_type"] == "hold"
+        assert np.allclose(held["action"][:6], held_at)
+        send_frame(sock, {"op": "operator", "key": "g"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        paused, _ = recv_frame(sock)
+        assert time.perf_counter() - started < 1.0
+        assert paused["action_type"] == "hold"
+        assert np.allclose(paused["action"][:6], held_at)
+        send_frame(sock, {"op": "operator", "key": "g"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "operator", "key": "t"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "observe"})
+        before, _ = recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "hold"})
+        human, _ = recv_frame(sock)
+        assert human["action_type"] == "human"
+        assert human["action"][0] > before["state"][0] + np.deg2rad(0.2)
+        send_frame(sock, {"op": "operator", "key": "t"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        blocked, _ = recv_frame(sock)
+        assert blocked["action_type"] == "hold"
+        assert np.allclose(blocked["action"][:6], human["action"][:6])
+        send_frame(sock, {"op": "step", "mode": "hold"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "observe"})
+        armed, _ = recv_frame(sock)
+        assert armed["motion_enabled"] is True and armed["done"] is False
+        send_frame(sock, {"op": "operator", "key": "s"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [1.0, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        ended, _ = recv_frame(sock)
+        assert ended["action_type"] == "hold"
+        assert np.allclose(ended["action"][:6], human["action"][:6])
+        send_frame(sock, {"op": "observe"})
+        done, _ = recv_frame(sock)
+        assert done["done"] is True and done["success"] is True
+        send_frame(sock, {"op": "close"})
+        recv_frame(sock)
+        sock.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_zero_target_does_not_move():
+    port = 18196
+    process = subprocess.Popen(
+        [str(PYTHON), str(ROOT / "agx_robot.py"), "--dry-robot", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+    )
+    try:
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        first, _ = recv_frame(sock)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0, 0, 0, 0, 0, 0, -1]})
+        refused, _ = recv_frame(sock)
+        assert refused["action_type"] == "hold"
+        assert np.allclose(refused["action"][:6], first["state"][:6])
+        send_frame(sock, {"op": "observe"})
+        failed, _ = recv_frame(sock)
+        assert failed["done"] is True and failed["success"] is False
+        send_frame(sock, {"op": "close"})
+        recv_frame(sock)
+        sock.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_four_class_windows_and_wrap():
+    capacity = 20
+    n_step = 4
+    dones = np.zeros(capacity, dtype=bool)
+    is_expert = np.zeros(capacity, dtype=bool)
+    is_hil = np.zeros(capacity, dtype=bool)
+    is_success = np.zeros(capacity, dtype=bool)
+    # Chronological order with insert_index 5: 5..19, 0..4.
+    # Five expert steps, five failed, five successful, five human. Each can hold a 4-step window.
+    is_expert[5:10] = True
+    dones[9] = True
+    dones[14] = True
+    is_success[15:20] = True
+    dones[19] = True
+    is_hil[0:5] = True
+    dones[4] = True
+    pools = valid_window_starts(dones, is_expert, is_hil, is_success, capacity, capacity, 5, n_step)
+    assert CLASS_ORDER == ("expert", "failure", "success", "human")
+    assert pools["expert"] and pools["failure"] and pools["success"] and pools["human"]
+    assert set(pools["expert"]).isdisjoint(pools["failure"])
+    assert set(pools["failure"]).isdisjoint(pools["success"])
+    assert set(pools["success"]).isdisjoint(pools["human"])
+    assert 3 not in [start for starts in pools.values() for start in starts]
+    drawn, stats = draw_stratified(pools, per_class=2, repeats=3, rng=np.random.default_rng(0))
+    assert drawn.shape == (3 * 8,)
+    for block, stat in zip(np.split(drawn, 3), stats):
+        assert block.shape == (8,)
+        for name, ratio in zip(CLASS_ORDER, (block[:2], block[2:4], block[4:6], block[6:8])):
+            assert set(ratio.tolist()).issubset(set(pools[name]))
+            assert stat[name]["resample_ratio"] == 2 / len(pools[name])
+    # After the ring wraps, overwritten expert rows leave that class.
+    is_expert[:8] = False
+    wrapped = valid_window_starts(dones, is_expert, is_hil, is_success, capacity, capacity, 8, n_step)
+    assert wrapped["expert"] == [] or all(start >= 8 for start in wrapped["expert"])
 
 
 def _connect(port):
@@ -115,4 +263,8 @@ if __name__ == "__main__":
     test_pad_and_images()
     test_one_episode()
     test_dry_robot_roundtrip()
+    test_no_startup_zero_command()
+    test_hold_pause_teach_and_label()
+    test_zero_target_does_not_move()
+    test_four_class_windows_and_wrap()
     print("insert online checks passed")

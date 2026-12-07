@@ -1,7 +1,8 @@
 """AGX side of Insert online interaction.
 
-Captures D435i + D405, reads RM65 joints, and either streams a clipped joint target
-or enters controller drag-teach. Nothing is written to disk.
+Captures D435i + D405, reads RM65 joints, and streams a clipped joint target.
+Drag-teach, pause and episode labels never send a joint-zero target.
+Nothing is written to disk.
 """
 from __future__ import annotations
 
@@ -18,6 +19,10 @@ import numpy as np
 
 from protocol import (
     AGX_PORT,
+    CONTROL_HZ,
+    CONTROL_HOLD,
+    CONTROL_HUMAN,
+    CONTROL_POLICY,
     IMAGE_SIZE,
     MAX_JOINT_STEP_DEG,
     PROMPT,
@@ -37,17 +42,22 @@ DEFAULT_ADDR = "192.168.1.18:8080"
 OPEN_POSITION = 1000
 PICK_SPEED = 500
 PICK_FORCE = 200
+LOOPBACK = {"127.0.0.1", "::1"}
 
 
 class RobotCore:
     def __init__(self, dry):
         self.dry = dry
-        self.lock = threading.Lock()
+        # One owner for controller RPCs and for the decision to send a motion.
+        self.command_lock = threading.Lock()
         self.clutch = bool(dry)
         self.drag = False
+        self.replan_hold = False
         self.waiting_reset = False
         self.ready = False
         self.latch = None
+        self.episode_closed = False
+        self.fault = None
         self.gripper = -1.0
         self.link = None
         self.cameras = None
@@ -67,57 +77,63 @@ class RobotCore:
         self._decode = decode_arm_state
         self._axis = apply_joint_axis_sign
         host, port = parse_real_addr(addr)
-        self.link = JsonArmLink.connect(host, port, timeout_s=8.0)
-        self._stop_drag(required=False)
-        self._q_deg = self._measured_deg()
+        with self.command_lock:
+            self.link = JsonArmLink.connect(host, port, timeout_s=8.0)
+            self._stop_drag_unlocked(required=False)
+            self._q_deg = self._measured_deg_unlocked()
         self.cameras = {"image": _Camera("D435I"), "wrist": _Camera("D405")}
         print(f"[agx] controller {host}:{port} joints_deg {np.round(self._q_deg, 2).tolist()}", flush=True)
 
     def close(self):
-        self._stop_drag(required=False)
+        self.revoke("robot closed")
         if self.cameras:
             for camera in self.cameras.values():
                 camera.close()
-        if self.link is not None:
-            self.link.close()
+        with self.command_lock:
+            if self.link is not None:
+                self.link.close()
+                self.link = None
 
     def on_key(self, key):
         key = key.strip().lower()[:1]
-        with self.lock:
+        if key == "t":
+            self._toggle_drag()
+            return
+        if key in {"o", "c"}:
+            self._set_gripper(-1.0 if key == "o" else 1.0)
+            return
+        with self.command_lock:
             if key == "r" and self.waiting_reset:
                 self.clutch = True
                 self.ready = True
                 print("[agx] reset accepted, policy motion armed", flush=True)
-            elif key == "g" and not self.waiting_reset:
+            elif key == "g" and not self.waiting_reset and not self.episode_closed:
                 self.clutch = not self.clutch
                 print(f"[agx] clutch {'ON' if self.clutch else 'OFF'}", flush=True)
-            elif key == "t" and not self.waiting_reset:
-                self._toggle_drag()
-            elif key == "o":
-                self._set_gripper(-1.0)
-            elif key == "c":
-                self._set_gripper(1.0)
             elif key in {"s", "f"} and not self.waiting_reset:
-                self.latch = key
-                print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE"), flush=True)
+                self._end_episode_unlocked(key)
 
     def reset(self):
-        with self.lock:
-            self._stop_drag(required=False)
+        with self.command_lock:
+            self._stop_drag_unlocked(required=False)
+            self.drag = False
+            self.replan_hold = False
             self.latch = None
+            self.fault = None
+            self.episode_closed = False
             self.ready = False
             self.waiting_reset = True
             self.clutch = self.dry
         self._set_gripper(-1.0)
         if self.dry:
-            with self.lock:
+            with self.command_lock:
                 self.ready = True
                 self.clutch = True
                 self.waiting_reset = False
             return self.observe()
         print("[agx] 摆好零件后按 r 开始。回合中 g 暂停，t 拖动示教，s 成功，f 失败，o 张开，c 闭合。", flush=True)
         while True:
-            with self.lock:
+            with self.command_lock:
                 if self.ready:
                     self.waiting_reset = False
                     break
@@ -127,11 +143,13 @@ class RobotCore:
     def observe(self):
         image, wrist = self._images()
         state = self._state()
-        with self.lock:
-            done = self.latch in {"s", "f"}
+        with self.command_lock:
             success = self.latch == "s"
+            done = self.latch in {"s", "f"}
             if done:
+                self._end_episode_unlocked("s" if success else "f")
                 self.latch = None
+            motion_enabled = self._motion_enabled_unlocked()
         reward = 1.0 if success else 0.0
         mask = 0.0 if done else 1.0
         header = dict(
@@ -142,36 +160,109 @@ class RobotCore:
             success=success,
             reward=reward,
             mask=mask,
+            motion_enabled=motion_enabled,
         )
         return header, pack_images(image, wrist)
 
-    def step(self, action):
+    def step(self, action, mode):
+        """POLICY moves. HOLD and a closed episode never send a joint target."""
+        mode = CONTROL_POLICY if mode == CONTROL_POLICY else CONTROL_HOLD
+        with self.command_lock:
+            dragging = self.drag and not self.episode_closed and self.latch not in {"s", "f"}
+            closed = self.episode_closed or self.latch in {"s", "f"} or self.fault is not None
+        if closed:
+            return self._pose_action(), CONTROL_HOLD
+        if dragging:
+            return self._human_action()
+        if mode != CONTROL_POLICY:
+            self._consume_replan_hold()
+            return self._pose_action(), CONTROL_HOLD
+        with self.command_lock:
+            if self._policy_blocked_unlocked():
+                # Already holding command_lock. Do not call _pose_action(); it takes the same lock.
+                return self._pose_unlocked(), CONTROL_HOLD
+            try:
+                executed = self._execute_policy_unlocked(action)
+            except Exception as exc:
+                self._fault_unlocked(f"policy command refused: {exc}")
+                print(f"[agx] {self.fault}", flush=True)
+                return self._cached_pose_unlocked(), CONTROL_HOLD
+            return executed, CONTROL_POLICY
+
+    def revoke(self, reason):
+        print(f"[agx] motion revoked: {reason}", flush=True)
+        with self.command_lock:
+            self._fault_unlocked(reason)
+            self._stop_drag_unlocked(required=False)
+            self.drag = False
+
+    def _human_action(self):
+        # One control period of hand motion, then the pose actually reached.
+        # That pose is a_t for the observation taken before this step.
+        time.sleep(1.0 / CONTROL_HZ)
+        with self.command_lock:
+            if self.episode_closed or self.latch in {"s", "f"} or self.fault is not None:
+                return self._pose_unlocked(), CONTROL_HOLD
+            if self.dry and self.drag:
+                self._q_deg = self._q_deg + np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0])
+            if not self.drag:
+                return self._pose_unlocked(), CONTROL_HOLD
+            return self._pose_unlocked(), CONTROL_HUMAN
+
+    def _consume_replan_hold(self):
+        with self.command_lock:
+            if self.replan_hold and not self.episode_closed and self.fault is None and self.latch not in {"s", "f"}:
+                self.replan_hold = False
+                self.clutch = True
+                print("[agx] hold confirmed, policy may replan", flush=True)
+
+    def _policy_blocked_unlocked(self):
+        return bool(
+            self.episode_closed
+            or self.latch in {"s", "f"}
+            or self.fault is not None
+            or self.drag
+            or self.replan_hold
+            or not self.clutch
+            or self.waiting_reset
+        )
+
+    def _execute_policy_unlocked(self, action):
         command = np.asarray(action, dtype=np.float64).reshape(-1)
         if command.shape != (7,) or not np.isfinite(command).all():
             raise ValueError("policy action must be 7 finite numbers")
         intent = self.gripper if abs(float(command[6])) < 1e-3 else gripper_intent(command[6])
-        with self.lock:
-            dragging = self.drag
-            clutch = self.clutch
-        if dragging:
-            self._set_gripper(self.gripper)
-            measured = radians_from_degrees(self._measured_deg())
-            executed = np.concatenate((measured, [self.gripper])).astype(np.float64)
-            return executed, "human"
-        while not clutch and not self.dry:
-            time.sleep(0.05)
-            with self.lock:
-                if self.drag:
-                    return self.step(action)
-                clutch = self.clutch
-                if self.latch in {"s", "f"}:
-                    break
-        current = self._measured_deg()
+        current = self._measured_deg_unlocked()
         commanded = clip_joint_command(current, command[:6], MAX_JOINT_STEP_DEG)
-        self._send_joints(commanded)
-        self._set_gripper(intent)
-        executed = np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
-        return executed, "policy"
+        self._send_joints_unlocked(commanded)
+        self._set_gripper_unlocked(intent)
+        return np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
+
+    def _end_episode_unlocked(self, key):
+        self.latch = key
+        self.episode_closed = True
+        self.clutch = False
+        self.replan_hold = False
+        print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
+
+    def _fault_unlocked(self, reason):
+        self.fault = str(reason)
+        self.episode_closed = True
+        self.clutch = False
+        self.replan_hold = False
+        if self.latch is None:
+            self.latch = "f"
+
+    def _motion_enabled_unlocked(self):
+        return bool(
+            self.clutch
+            and not self.drag
+            and not self.replan_hold
+            and not self.episode_closed
+            and self.fault is None
+            and not self.waiting_reset
+            and self.latch not in {"s", "f"}
+        )
 
     def _images(self):
         if self.dry:
@@ -183,10 +274,22 @@ class RobotCore:
         return pad_square(self.cameras["image"].latest()), pad_square(self.cameras["wrist"].latest())
 
     def _state(self):
-        joints = radians_from_degrees(self._measured_deg())
-        return np.concatenate((joints, [self.gripper])).astype(np.float32)
+        with self.command_lock:
+            return self._pose_unlocked().astype(np.float32)
 
-    def _measured_deg(self):
+    def _pose_action(self):
+        with self.command_lock:
+            return self._pose_unlocked()
+
+    def _pose_unlocked(self):
+        joints = radians_from_degrees(self._measured_deg_unlocked())
+        return np.concatenate((joints, [self.gripper])).astype(np.float64)
+
+    def _cached_pose_unlocked(self):
+        joints = radians_from_degrees(self._q_deg)
+        return np.concatenate((joints, [self.gripper])).astype(np.float64)
+
+    def _measured_deg_unlocked(self):
         if self.dry or self.link is None:
             return self._q_deg.copy()
         raw = self.link.rpc({"command": "get_current_arm_state"}, timeout_s=1.0)
@@ -199,11 +302,12 @@ class RobotCore:
         self._q_deg = degrees
         return degrees.copy()
 
-    def _send_joints(self, degrees):
+    def _send_joints_unlocked(self, degrees):
         if self.dry:
             self._q_deg = np.asarray(degrees, dtype=np.float64).reshape(6)
             return
         from real.json_codec import encode_joint_deg
+
         payload = {
             "command": "movej_canfd",
             "joint": encode_joint_deg(degrees),
@@ -212,6 +316,10 @@ class RobotCore:
         self.link.send_stream(payload, timeout_s=0.05)
 
     def _set_gripper(self, intent):
+        with self.command_lock:
+            self._set_gripper_unlocked(intent)
+
+    def _set_gripper_unlocked(self, intent):
         intent = gripper_intent(intent)
         if intent == self.gripper and not self.dry:
             return
@@ -228,18 +336,25 @@ class RobotCore:
             print("[agx] gripper command timed out; continuing", flush=True)
 
     def _toggle_drag(self):
-        if self.drag:
-            self._stop_drag(required=True)
+        with self.command_lock:
+            if self.waiting_reset or self.episode_closed:
+                print("[agx] drag ignored while the episode is closed or resetting", flush=True)
+                return
+            starting = not self.drag
+            if starting:
+                self._start_drag_unlocked()
+                self.drag = True
+                self.clutch = False
+                self.replan_hold = False
+                print("[agx] drag teach ON: move the arm by hand", flush=True)
+                return
+            self._stop_drag_unlocked(required=True)
             self.drag = False
-            self.clutch = True
-            print("[agx] drag teach OFF, policy resumes on the next step", flush=True)
-            return
-        self._start_drag()
-        self.drag = True
-        self.clutch = False
-        print("[agx] drag teach ON: move the arm by hand", flush=True)
+            self.clutch = False
+            self.replan_hold = True
+            print("[agx] drag teach OFF, holding until a new policy chunk", flush=True)
 
-    def _start_drag(self):
+    def _start_drag_unlocked(self):
         if self.dry:
             self._q_deg = self._q_deg + np.array([2.0, 0, 0, 0, 0, 0])
             return
@@ -247,7 +362,7 @@ class RobotCore:
         if reply.get("command") != "start_drag_teach" or reply.get("drag_teach") is not True:
             raise RuntimeError(f"start_drag_teach was not confirmed: {reply}")
 
-    def _stop_drag(self, required):
+    def _stop_drag_unlocked(self, required):
         if self.dry or self.link is None:
             return
         try:
@@ -336,7 +451,16 @@ def _keyboard(robot):
         termios.tcsetattr(fd, termios.TCSADRAIN, original)
 
 
+def _allowed(header, peer):
+    if peer[0] in LOOPBACK:
+        return True
+    token = os.environ.get("INSERT_ARM_TOKEN", "")
+    return bool(token) and header.get("token") == token
+
+
 def serve(robot, host, port):
+    if host in {"0.0.0.0", "::"} and not os.environ.get("INSERT_ARM_TOKEN"):
+        print("[agx] remote clients are rejected until INSERT_ARM_TOKEN is set. Keep the physical e-stop.", flush=True)
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host, port))
@@ -346,18 +470,25 @@ def serve(robot, host, port):
         conn, addr = server.accept()
         tcp_nodelay(conn)
         print(f"[agx] rollout connected from {addr}", flush=True)
+        accepted = False
         try:
-            _serve_connection(robot, conn)
+            accepted = _serve_connection(robot, conn, addr)
         except ConnectionError as exc:
             print(f"[agx] rollout connection closed: {exc}", flush=True)
         finally:
             conn.close()
-            robot._stop_drag(required=False)
+            if accepted:
+                robot.revoke("rollout connection closed")
 
 
-def _serve_connection(robot, conn):
+def _serve_connection(robot, conn, peer):
+    accepted = False
     while True:
         header, _payload = recv_frame(conn)
+        if not _allowed(header, peer):
+            send_frame(conn, {"status": "error", "message": "unauthorized"})
+            return accepted
+        accepted = True
         op = header["op"]
         if op == "ping":
             send_frame(conn, {"status": "success", "prompt": PROMPT, "image_size": IMAGE_SIZE})
@@ -371,17 +502,21 @@ def _serve_connection(robot, conn):
             obs_header, images = robot.observe()
             send_frame(conn, obs_header, images)
         elif op == "step":
-            action, action_type = robot.step(header["action"])
+            action, action_type = robot.step(header.get("action"), header.get("mode", CONTROL_HOLD))
             send_frame(conn, {
                 "status": "success",
                 "action": action.tolist(),
                 "action_type": action_type,
             })
+        elif op == "fault":
+            robot.revoke(str(header.get("reason", "rollout fault")))
+            send_frame(conn, {"status": "success"})
         elif op == "close":
             send_frame(conn, {"status": "success"})
-            return
+            return accepted
         else:
             send_frame(conn, {"status": "error", "message": f"unknown op {op}"})
+    return accepted
 
 
 def main():

@@ -1,0 +1,238 @@
+--- expo_ft/data/replay_buffer.py.pre_insert	2026-12-07 03:17:18.087617250 +0000
++++ expo_ft/data/replay_buffer.py	2026-12-07 03:17:18.092242365 +0000
+@@ -176,6 +176,7 @@
+             is_hil=np.empty((capacity,), dtype=bool),
+             hil_chunk=np.empty((capacity,), dtype=bool),
+             is_success=np.zeros((capacity,), dtype=bool),
++            is_expert=np.zeros((capacity,), dtype=bool),  # insert-real-hook
+             episode_step=np.zeros((capacity,), dtype=np.int32),
+         )
+         super().__init__(dataset_dict)
+@@ -297,6 +298,7 @@
+             data_dict.get("hil_chunk", result["is_hil"]), dtype=bool
+         )
+         result["is_success"] = np.asarray(data_dict.get("is_success", False), dtype=bool)
++        result["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)
+         result["episode_step"] = np.asarray(data_dict.get("episode_step", 0), dtype=np.int32)
+ 
+         return result
+@@ -315,6 +317,7 @@
+         obs_data_dict["is_hil"] = np.asarray(is_hil, dtype=bool)
+         obs_data_dict["hil_chunk"] = np.asarray(is_hil, dtype=bool)
+         obs_data_dict["is_success"] = np.asarray(data_dict.get("is_success", False), dtype=bool)
++        obs_data_dict["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)  # insert-real-hook
+         done = bool(data_dict["dones"])
+         if self._prev_is_hil and not is_hil:
+             self._ep_step_counter = 0  # post-override boot: the driver clears its prefix cache
+@@ -350,6 +353,7 @@
+             # Offline demos are treated as expert/HIL data for BC and success-only actor updates.
+             transition_dict.setdefault("is_hil", True)
+             transition_dict.setdefault("is_success", True)
++            transition_dict.setdefault("is_expert", True)  # insert-real-hook
+             self.insert(transition_dict)
+ 
+     def _build_transform_pipeline(self):
+@@ -436,7 +440,8 @@
+         return _take_rows(arr, indices, out=out)
+ 
+     def sample_jax(self, batch_size: int, keys=None, data_sharding=None,
+-                       hil_only: bool = False, success_only: bool = False):
++                       hil_only: bool = False, success_only: bool = False,
++                       indices=None):  # insert-real-hook
+         n_step = self._replan_steps  # critic reward window: one executed chunk
+         assert len(self) >= n_step, "Replay buffer size must be greater than the sample window"
+         if not hasattr(self, "rng"):
+@@ -445,34 +450,42 @@
+         if keys is None:
+             skipped = {_critic_key_to_storage(c) for c in ALL_CAMERA_KEYS} - set(self._gather_storage)
+             skipped |= {k + "_mask" for k in skipped}
++            skipped.add("is_expert")  # insert-real-hook: label, not a model input
+             keys = [k for k in self.dataset_dict.keys() if k not in skipped]
+ 
+-        key, rng = jax.random.split(self.rng)
+-        max_start = len(self) - n_step
+-        if hil_only:
+-            eligible_indices = np.flatnonzero(self.dataset_dict["hil_chunk"][:max_start])
+-            if len(eligible_indices) == 0:
+-                raise ValueError(
+-                    "No HIL-annotated action chunks available for hil_only sampling."
++        if indices is None:  # insert-real-hook
++            key, rng = jax.random.split(self.rng)
++            max_start = len(self) - n_step
++            if hil_only:
++                eligible_indices = np.flatnonzero(self.dataset_dict["hil_chunk"][:max_start])
++                if len(eligible_indices) == 0:
++                    raise ValueError(
++                        "No HIL-annotated action chunks available for hil_only sampling."
++                    )
++                sampled_positions = jax.random.randint(
++                    key, (batch_size,), minval=0, maxval=len(eligible_indices)
+                 )
+-            sampled_positions = jax.random.randint(
+-                key, (batch_size,), minval=0, maxval=len(eligible_indices)
+-            )
+-            indices = eligible_indices[np.asarray(sampled_positions)]
+-        elif success_only:
+-            eligible_indices = np.flatnonzero(self.dataset_dict["is_success"][:max_start])
+-            if len(eligible_indices) == 0:
+-                self.rng = rng
+-                return None
+-            sampled_positions = jax.random.randint(
+-                key, (batch_size,), minval=0, maxval=len(eligible_indices)
+-            )
+-            indices = eligible_indices[np.asarray(sampled_positions)]
++                indices = eligible_indices[np.asarray(sampled_positions)]
++            elif success_only:
++                eligible_indices = np.flatnonzero(self.dataset_dict["is_success"][:max_start])
++                if len(eligible_indices) == 0:
++                    self.rng = rng
++                    return None
++                sampled_positions = jax.random.randint(
++                    key, (batch_size,), minval=0, maxval=len(eligible_indices)
++                )
++                indices = eligible_indices[np.asarray(sampled_positions)]
++            else:
++                indices = jax.random.randint(
++                    key, (batch_size,), minval=0, maxval=max_start
++                )
++            self.rng = rng
+         else:
+-            indices = jax.random.randint(
+-                key, (batch_size,), minval=0, maxval=max_start
+-            )
+-        self.rng = rng
++            indices = np.asarray(indices, dtype=np.int64).reshape(-1)
++            if indices.shape != (batch_size,):
++                raise ValueError("sample_jax indices must have length batch_size")
++            if np.any((indices < 0) | (indices >= self._capacity)):
++                raise ValueError("sample_jax indices are outside the buffer")
+ 
+         jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}
+ 
+--- expo_ft/agents/alg/expo_ft.py.pre_insert	2026-12-07 03:17:18.087776540 +0000
++++ expo_ft/agents/alg/expo_ft.py	2026-12-07 03:17:18.093397305 +0000
+@@ -870,19 +870,19 @@
+         return self.replace(critic=critic, target_critic=target_critic, batch_encoder=batch_encoder, rng=rng), info
+ 
+ 
+-    def update(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None):
+-        # Drop stale inference copies before JIT; rebuild after so rollouts use new weights.
++    def update(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None, edit_batch: DatasetDict = None):
++        # insert-real-hook: edit_batch is an optional uniform sample for the edit policy.
+         new_agent, info = self.replace(_infer_cache=None)._update_jit(
+-            agent.replace(_infer_cache=None), batch, utd_ratio, actor_batch
++            agent.replace(_infer_cache=None), batch, utd_ratio, actor_batch, edit_batch
+         )
+         return new_agent.cache_infer_params(), info
+ 
+ 
+     @partial(jax.jit, static_argnames="utd_ratio")
+-    def _update_jit(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None):
++    def _update_jit(self, agent, batch: DatasetDict, utd_ratio: int, actor_batch: DatasetDict = None, edit_batch: DatasetDict = None):
+         agent, last_minibatch, critic_info = self._critic_stage(agent, batch, utd_ratio)
+         agent, actor_info = self._vla_stage(agent, last_minibatch, actor_batch)
+-        return self._edit_stage(agent, last_minibatch, actor_info, critic_info)
++        return self._edit_stage(agent, last_minibatch, actor_info, critic_info, edit_batch)
+ 
+     def _critic_stage(self, agent, batch, utd_ratio):
+         batch = batch.copy()
+@@ -945,11 +945,19 @@
+ 
+         return new_agent, actor_info
+ 
+-    def _edit_stage(self, new_agent, last_minibatch, actor_info, critic_info):
++    def _edit_stage(self, new_agent, last_minibatch, actor_info, critic_info, edit_batch=None):
++        # insert-real-hook: uniform edit batch, otherwise the last critic minibatch.
+         actor_info = dict(actor_info)
++        source = last_minibatch
++        if edit_batch is not None:
++            edit_batch = edit_batch.copy()
++            rng, key = jax.random.split(new_agent.rng)
++            edit_batch["image"] = self.data_augmentation_fn(key, edit_batch["image"])
++            new_agent = new_agent.replace(rng=rng)
++            source = prepare_critic_batch(edit_batch, self.actor.model_config.action_dim, self.action_dim, self.state_dim, self.action_horizon, self.replan_steps, self.critic_camera_keys)
+ 
+         if self.n_edit_samples > 0:
+-            new_agent, r_actor_info = new_agent.update_edit_actor(last_minibatch)
++            new_agent, r_actor_info = new_agent.update_edit_actor(source)
+             new_agent, temp_info = new_agent.update_temperature(r_actor_info["entropy"])
+             actor_info = {**actor_info, **r_actor_info, **temp_info}
+ 
+--- expo_ft/env/env_client.py.pre_insert	2026-12-07 03:17:18.087871845 +0000
++++ expo_ft/env/env_client.py	2026-12-07 03:17:18.096682733 +0000
+@@ -38,6 +38,7 @@
+         # Termination/detection piggybacked on the last get_observation() response,
+         # consumed by get_info_for_step() so it needs no separate round-trip.
+         self._last_info = None
++        self.motion_enabled = True  # insert-real-hook
+         # The accept server runs in a background thread and hands each incoming
+         # connection to the calling loop via this condition/slot.
+         self._server = None
+@@ -122,9 +123,10 @@
+                 pass
+             self._server = None
+ 
+-    def _call_operation(self, operation: str, request: dict) -> dict:
++    def _call_operation(self, operation: str, request: dict, *, retry: bool = True) -> dict:
+         last_exc = None
+-        for attempt in range(3):
++        attempts = 3 if retry else 1  # insert-real-hook
++        for attempt in range(attempts):
+             try:
+                 conn = self._get_connection()
+                 conn.send(self._packer.pack({"operation": operation, **request}))
+@@ -140,7 +142,7 @@
+             except _RETRY_EXC as e:
+                 last_exc = e
+                 self._close_connection()
+-                if attempt < 2:
++                if attempt < attempts - 1:
+                     logging.debug(
+                         "EnvClient %s connection dropped (attempt %s), re-accepting...",
+                         operation, attempt + 1,
+@@ -168,9 +170,11 @@
+         response = self._call_operation("reset", {"env_id": env_id})
+         return response["observation"], response["done"]
+ 
+-    def step(self, env_id: str, action: np.ndarray) -> Tuple[np.ndarray, str]:
++    def step(self, env_id: str, action: np.ndarray, mode: str = "policy", *, retry: bool = True) -> Tuple[np.ndarray, str]:
+         """Step the environment. Returns (real_executed_action, action_type)."""
+-        response = self._call_operation("step", {"env_id": env_id, "action": action})
++        response = self._call_operation(
++            "step", {"env_id": env_id, "action": action, "mode": mode}, retry=retry,
++        )  # insert-real-hook
+         real_action = np.array(response.get("action", action))
+         action_type = response.get("action_type", "policy")
+         return real_action, action_type
+@@ -180,6 +184,8 @@
+         response = self._call_operation("get_observation", {"env_id": env_id})
+         # Termination/detection is piggybacked on the obs response (server computes it on
+         # the same frame). Cache it so get_info_for_step needs no separate round-trip.
++        if "motion_enabled" in response:  # insert-real-hook
++            self.motion_enabled = bool(response["motion_enabled"])
+         if "done" in response:
+             self._last_info = (
+                 response["done"], response["success"],
+@@ -216,6 +222,7 @@
+         self.client = EnvClient(host=host, port=port)
+         self.env_id, self.task_description = self.client.create_env(env_creation_request)
+         self.env_creation_request = env_creation_request
++        self.retry_motion = True  # insert-real-hook
+ 
+     def _call(self, op_name: str, thunk):
+         """Run an op; if the server returns an error, recreate env + reset, then retry."""
+@@ -250,9 +257,12 @@
+         observation, _ = self._call("reset", lambda: self.client.reset(self.env_id))
+         return observation
+ 
+-    def step(self, action):
++    def step(self, action, mode="policy"):
+         """Step the environment. Returns (real_executed_action, action_type)."""
+-        return self._call("step", lambda: self.client.step(self.env_id, action))
++        thunk = lambda: self.client.step(self.env_id, action, mode=mode, retry=self.retry_motion)
++        if not self.retry_motion:  # insert-real-hook: do not resend a real-robot command
++            return thunk()
++        return self._call("step", thunk)
+ 
+     def get_observation(self):
+         """Get the observation of the environment."""
