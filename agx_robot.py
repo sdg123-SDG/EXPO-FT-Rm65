@@ -39,17 +39,19 @@ from protocol import (
 VDO_ROOT = Path("/home/agx/SDG-VLA-RM65/vdo-rm65b")
 DEPS_ROOT = Path("/home/agx/SDG-VLA-RM65/deps")
 DEFAULT_ADDR = "192.168.1.18:8080"
+# Same opening units as the teleop set_gripper_position command:
+# 1 is fully closed, 1000 is fully open.
+CLOSE_POSITION = 1
 OPEN_POSITION = 1000
-PICK_SPEED = 500
-PICK_FORCE = 200
 LOOPBACK = {"127.0.0.1", "::1"}
 LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 
 
 def _stop_reply_accepted(reply):
-    """RM65 JSON success is the boolean field named ``set_arm_stop``.
+    """The live controller success bit is ``arm_stop``.
 
-    A reply that only echoes ``command`` is not a confirmation.
+    ``set_arm_stop: true`` is also accepted. A reply that only echoes
+    ``command`` is not a confirmation.
     """
     if not isinstance(reply, dict):
         return False
@@ -58,18 +60,34 @@ def _stop_reply_accepted(reply):
     for name in ("arm_err", "sys_err"):
         if name in reply and int(reply[name] or 0) != 0:
             return False
-    return reply.get("set_arm_stop") is True
+    if reply.get("arm_stop") is False or reply.get("set_arm_stop") is False:
+        return False
+    return reply.get("arm_stop") is True or reply.get("set_arm_stop") is True
 
 
-def _gripper_reply_accepted(reply, command):
-    """state=True accepts the command. It does not mean the fingers have finished."""
-    if not isinstance(reply, dict):
-        return False
-    if reply.get("status") in {"false", False, "error"}:
-        return False
-    if reply.get("state") is not True:
-        return False
-    return reply.get("command") in {command, "set_gripper", "set_gripper_position", "set_gripper_pick_on"}
+def _send_gripper_command(link, payload):
+    """Write one gripper command and do not read a reply.
+
+    This controller accepts the position command and does not answer it.
+    """
+    send_only = getattr(link, "send_only", None)
+    if send_only is not None:
+        send_only(payload)
+        return
+    import json
+
+    line = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\r\n"
+    if not link._lock.acquire(timeout=0.2):
+        raise TimeoutError("controller send lock deadline exceeded")
+    try:
+        previous = link._sock.gettimeout()
+        try:
+            link._sock.settimeout(0.2)
+            link._sock.sendall(line)
+        finally:
+            link._sock.settimeout(previous)
+    finally:
+        link._lock.release()
 
 
 class RobotCore:
@@ -192,7 +210,7 @@ class RobotCore:
             self.clutch = False
         if not self._set_gripper(-1.0):
             with self.command_lock:
-                self.fault = "gripper open was not confirmed at reset"
+                self.fault = "gripper open command was not sent"
                 self.episode_closed = True
                 self.learner_released = False
             raise RuntimeError(self.fault)
@@ -475,21 +493,13 @@ class RobotCore:
             return True
         if intent == self.gripper and self.gripper_confirmed:
             return True
-        if intent > 0:
-            payload = {"command": "set_gripper_pick_on", "speed": PICK_SPEED, "force": PICK_FORCE, "block": False}
-        else:
-            payload = {"command": "set_gripper_position", "position": OPEN_POSITION, "block": False}
+        position = CLOSE_POSITION if intent > 0 else OPEN_POSITION
+        payload = {"command": "set_gripper_position", "position": position, "block": False}
         try:
-            # Acks are often slower than one control tick. state=True means the
-            # controller accepted the command, not that the fingers have finished.
-            reply = self.link.rpc(payload, timeout_s=1.0)
-        except TimeoutError:
+            _send_gripper_command(self.link, payload)
+        except Exception as exc:
             self.gripper_confirmed = False
-            print("[agx] gripper command was not confirmed", flush=True)
-            return False
-        if not _gripper_reply_accepted(reply, payload["command"]):
-            self.gripper_confirmed = False
-            print(f"[agx] gripper command was not accepted: {reply}", flush=True)
+            print(f"[agx] gripper command was not sent: {exc}", flush=True)
             return False
         self.gripper = intent
         self.gripper_confirmed = True

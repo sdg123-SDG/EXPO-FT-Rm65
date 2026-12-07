@@ -319,13 +319,19 @@ def test_stop_and_gripper_must_be_accepted():
             self.stop_reply = stop_reply
             self.gripper_reply = gripper_reply
             self.sent = []
+            self.gripper_payloads = []
 
         def rpc(self, payload, timeout_s=1.0):
             if payload["command"] == "set_arm_stop":
                 if isinstance(self.stop_reply, Exception):
                     raise self.stop_reply
                 return self.stop_reply
-            return self.gripper_reply
+            raise AssertionError("gripper commands are send-only")
+
+        def send_only(self, payload):
+            if self.gripper_reply == "fail":
+                raise TimeoutError("not sent")
+            self.gripper_payloads.append(dict(payload))
 
         def send_stream(self, payload, timeout_s=0.05):
             self.sent.append(payload)
@@ -345,17 +351,20 @@ def test_stop_and_gripper_must_be_accepted():
         pass
 
     gripper = RobotCore(dry=False)
-    gripper.link = Link(
-        {"command": "set_arm_stop", "set_arm_stop": True},
-        {"command": "set_gripper_pick_on", "state": False},
-    )
-    assert gripper._set_gripper_unlocked(1.0) is False
-    assert gripper.gripper == -1.0 and gripper.gripper_confirmed is False
-    gripper.link.gripper_reply = {"command": "set_gripper_pick_on", "state": True}
+    gripper.link = Link({"command": "set_arm_stop", "set_arm_stop": True}, None)
     assert gripper._set_gripper_unlocked(1.0) is True
     assert gripper.gripper == 1.0 and gripper.gripper_confirmed is True
+    assert gripper.link.gripper_payloads[-1] == {
+        "command": "set_gripper_position", "position": 1, "block": False,
+    }
+    assert gripper._set_gripper_unlocked(-1.0) is True
+    assert gripper.gripper == -1.0
+    assert gripper.link.gripper_payloads[-1] == {
+        "command": "set_gripper_position", "position": 1000, "block": False,
+    }
+    gripper.gripper = -1.0
     gripper.gripper_confirmed = False
-    gripper.link.gripper_reply = {"command": "set_gripper_pick_on", "state": False}
+    gripper.link.gripper_reply = "fail"
     gripper._measured_deg_unlocked = lambda: gripper._q_deg.copy()
     assert gripper._execute_policy_unlocked([0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]) is None
     assert gripper.link.sent == []
@@ -366,7 +375,9 @@ def test_faults_are_not_task_failures_and_keys_survive():
 
     assert _stop_reply_accepted({"command": "set_arm_stop"}) is False
     assert _stop_reply_accepted({"command": "set_arm_stop", "set_arm_stop": True}) is True
+    assert _stop_reply_accepted({"command": "set_arm_stop", "arm_stop": True}) is True
     assert _stop_reply_accepted({"set_arm_stop": True, "arm_err": 1}) is False
+    assert _stop_reply_accepted({"arm_stop": True, "arm_err": 1}) is False
     trainer = (ROOT / "train_insert_real.py").read_text(encoding="utf-8")
     assert "sink._transitions.clear()" in trainer
 
@@ -469,9 +480,9 @@ def test_gripper_timeout_does_not_change_state():
         def __init__(self):
             self.calls = 0
 
-        def rpc(self, payload, timeout_s=0.2):
+        def send_only(self, payload):
             self.calls += 1
-            raise TimeoutError("no ack")
+            raise TimeoutError("not sent")
 
     robot = RobotCore(dry=False)
     robot.link = Link()
