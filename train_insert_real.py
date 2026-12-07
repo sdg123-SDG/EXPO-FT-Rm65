@@ -35,6 +35,8 @@ from expo_ft.agents.vla.pi05 import build_pi05
 import openpi.training.sharding as openpi_sharding
 
 import warnings
+
+from experience_classes import hold_splits_segment
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 FLAGS = flags.FLAGS
@@ -197,6 +199,10 @@ def main(_):
     )
     replay_buffer = create_replay_buffer(**rb_args)
     offline_replay_buffer = create_replay_buffer(**rb_args)
+    if FLAGS.config_task.env_type == "insert_real":
+        # Uniform critic, VLA and edit samples share the segment check. LIBERO leaves this off.
+        replay_buffer.enforce_segment_continuity = True
+        offline_replay_buffer.enforce_segment_continuity = True
 
     actor_success_only = getattr(FLAGS.config, "actor_success_only", False)
     if FLAGS.critic_sampling == "stratified":
@@ -349,6 +355,8 @@ def main(_):
     if FLAGS.config_task.env_type == "insert_real":
         # A lost step reply must not be sent to the arm a second time.
         env.retry_motion = False
+        # The first reset has no learner update behind it. Release as soon as the scene is ready.
+        env.client.release_policy(env.env_id)
     logging.info(f"Created training environment {env.env_id}")
 
     episode_log = EpisodeState()
@@ -446,8 +454,7 @@ def main(_):
     action_plan = deque()
     action_type = "policy"
     segment_id = 0
-    hold_gap = False
-    last_recorded_state = None
+    hold_baseline = None
     episodes_since_update = 0
     transitions_since_update = 0
     combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
@@ -567,27 +574,17 @@ def main(_):
         if action_type in {"human", "hold"}:
             action_plan.clear()
             sampler.on_human_takeover()
-        if is_insert and action_type == "hold":
-            hold_gap = True
+        if is_insert and action_type == "hold" and hold_baseline is None:
+            # The observation at the start of the hold, after the previous action.
+            hold_baseline = np.asarray(observation["state"], dtype=np.float64).reshape(-1).copy()
 
         if action_type in {"policy", "human"} and not done and (is_insert or send_policy or action_type == "human"):
             state_now = np.asarray(observation["state"], dtype=np.float64).reshape(-1)
-            if (
-                is_insert
-                and hold_gap
-                and last_recorded_state is not None
-                and state_now.shape == last_recorded_state.shape
-                and (
-                    np.max(np.abs(state_now[:6] - last_recorded_state[:6])) > np.deg2rad(1.0)
-                    or abs(float(state_now[6]) - float(last_recorded_state[6])) > 0.5
-                )
-            ):
-                # The arm or gripper changed during an unrecorded hold.
+            scene_adjusted = bool(getattr(env.client, "scene_adjusted", False)) if is_insert else False
+            if is_insert and hold_splits_segment(state_now, hold_baseline, scene_adjusted):
                 # Split the segment. Do not mark the task as done.
                 segment_id += 1
-            hold_gap = False
-            if is_insert:
-                last_recorded_state = state_now.copy()
+            hold_baseline = None
             transition = dict(
                 observations=observation,
                 actions=real_action,
@@ -640,6 +637,9 @@ def main(_):
             sink.flush_episode(i, agent)
 
             pending_reset.result()  # re-raises reset failures on the main thread
+            if is_insert and not (FLAGS.stop_after_one_update and updates_completed == 1):
+                # Scene reset and the learner update are both finished. Only then may the arm move.
+                env.client.release_policy(env.env_id)
             if FLAGS.stop_after_one_update and updates_completed == 1:
                 if checkpoint_manager.latest_step() != i:
                     save_checkpoint(checkpoint_manager, agent, i)
@@ -656,8 +656,7 @@ def main(_):
             action_type = "policy"
             action_plan.clear()
             segment_id = 0
-            hold_gap = False
-            last_recorded_state = None
+            hold_baseline = None
 
         timer.tock("post_step")
         timer.tock("loop_time")

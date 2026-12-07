@@ -1,5 +1,5 @@
 --- expo_ft/data/replay_buffer.py.pre_insert	2026-12-07 03:17:18.087617250 +0000
-+++ expo_ft/data/replay_buffer.py	2026-12-07 03:39:12.405849920 +0000
++++ expo_ft/data/replay_buffer.py	2026-12-07 04:02:06.983136867 +0000
 @@ -176,6 +176,9 @@
              is_hil=np.empty((capacity,), dtype=bool),
              hil_chunk=np.empty((capacity,), dtype=bool),
@@ -57,7 +57,7 @@
          n_step = self._replan_steps  # critic reward window: one executed chunk
          assert len(self) >= n_step, "Replay buffer size must be greater than the sample window"
          if not hasattr(self, "rng"):
-@@ -445,34 +458,45 @@
+@@ -445,35 +458,86 @@
          if keys is None:
              skipped = {_critic_key_to_storage(c) for c in ALL_CAMERA_KEYS} - set(self._gather_storage)
              skipped |= {k + "_mask" for k in skipped}
@@ -77,14 +77,18 @@
 +        if indices is None:  # insert-real-hook
 +            key, rng = jax.random.split(self.rng)
 +            max_start = len(self) - n_step
-+            if hil_only:
-+                eligible_indices = np.flatnonzero(self.dataset_dict["hil_chunk"][:max_start])
-+                if len(eligible_indices) == 0:
-+                    raise ValueError(
-+                        "No HIL-annotated action chunks available for hil_only sampling."
-+                    )
-+                sampled_positions = jax.random.randint(
-+                    key, (batch_size,), minval=0, maxval=len(eligible_indices)
++            _continuous = None
++            if getattr(self, "enforce_segment_continuity", False):  # insert-real-hook
++                from experience_classes import continuous_starts
++                _continuous = continuous_starts(
++                    self.dataset_dict["dones"],
++                    self.dataset_dict["segment_id"],
++                    self.dataset_dict["actions"],
++                    len(self),
++                    self._capacity,
++                    self._insert_index,
++                    int(self._action_horizon) if success_only else int(n_step),
++                    need_next=not success_only,
                  )
 -            sampled_positions = jax.random.randint(
 -                key, (batch_size,), minval=0, maxval=len(eligible_indices)
@@ -99,9 +103,23 @@
 -                key, (batch_size,), minval=0, maxval=len(eligible_indices)
 -            )
 -            indices = eligible_indices[np.asarray(sampled_positions)]
++                _continuous = _continuous[_continuous < max_start]
++            if hil_only:
++                eligible_indices = np.flatnonzero(self.dataset_dict["hil_chunk"][:max_start])
++                if _continuous is not None:  # insert-real-hook
++                    eligible_indices = np.intersect1d(eligible_indices, _continuous)
++                if len(eligible_indices) == 0:
++                    raise ValueError(
++                        "No HIL-annotated action chunks available for hil_only sampling."
++                    )
++                sampled_positions = jax.random.randint(
++                    key, (batch_size,), minval=0, maxval=len(eligible_indices)
++                )
 +                indices = eligible_indices[np.asarray(sampled_positions)]
 +            elif success_only:
 +                eligible_indices = np.flatnonzero(self.dataset_dict["is_success"][:max_start])
++                if _continuous is not None:  # insert-real-hook
++                    eligible_indices = np.intersect1d(eligible_indices, _continuous)
 +                if len(eligible_indices) == 0:
 +                    self.rng = rng
 +                    return None
@@ -110,24 +128,47 @@
 +                )
 +                indices = eligible_indices[np.asarray(sampled_positions)]
 +            else:
-+                indices = jax.random.randint(
-+                    key, (batch_size,), minval=0, maxval=max_start
-+                )
++                if _continuous is not None:  # insert-real-hook
++                    if len(_continuous) == 0:
++                        raise ValueError("No continuous critic windows are available.")
++                    sampled_positions = jax.random.randint(
++                        key, (batch_size,), minval=0, maxval=len(_continuous)
++                    )
++                    indices = _continuous[np.asarray(sampled_positions)]
++                else:
++                    indices = jax.random.randint(
++                        key, (batch_size,), minval=0, maxval=max_start
++                    )
 +            self.rng = rng
          else:
 -            indices = jax.random.randint(
 -                key, (batch_size,), minval=0, maxval=max_start
--            )
--        self.rng = rng
 +            indices = np.asarray(indices, dtype=np.int64).reshape(-1)
 +            if indices.shape != (batch_size,):
 +                raise ValueError("sample_jax indices must have length batch_size")
 +            if np.any((indices < 0) | (indices >= self._capacity)):
 +                raise ValueError("sample_jax indices are outside the buffer")
- 
++
++        if explicit_indices and getattr(self, "enforce_segment_continuity", False):  # insert-real-hook
++            from experience_classes import continuous_starts
++            _ok = continuous_starts(
++                self.dataset_dict["dones"],
++                self.dataset_dict["segment_id"],
++                self.dataset_dict["actions"],
++                len(self),
++                self._capacity,
++                self._insert_index,
++                int(n_step),
++                need_next=True,
+             )
+-        self.rng = rng
+-
++            if np.any(~np.isin(indices, _ok)):
++                raise ValueError("sample_jax indices leave the continuous critic windows")
          jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}
  
-@@ -486,6 +510,22 @@
+         next_indices = (indices + n_step) % self._capacity
+@@ -486,6 +550,22 @@
          img_keys = [k for st in self._gather_storage for k in (st, st + "_mask")]
          nxt = {k: self._gather("next_" + k, _dd[k], next_indices) for k in img_keys}
          next_st = _dd["state"][next_indices]
@@ -150,7 +191,7 @@
  
          if self._delay == 0:
              # next_delayed_indices == next_indices; reuse the next_* gathers instead of
-@@ -504,8 +544,8 @@
+@@ -504,8 +584,8 @@
                  **{f"next_delayed_{k}": v for k, v in nd.items()},
                  "next_delayed_state": nd_st,
                  # pi05 tokenizes the state into the prompt: use the next step's prompt for next-action sampling.
@@ -211,16 +252,17 @@
              actor_info = {**actor_info, **r_actor_info, **temp_info}
  
 --- expo_ft/env/env_client.py.pre_insert	2026-12-07 03:17:18.087871845 +0000
-+++ expo_ft/env/env_client.py	2026-12-07 03:17:18.096682733 +0000
-@@ -38,6 +38,7 @@
++++ expo_ft/env/env_client.py	2026-12-07 04:03:29.730941261 +0000
+@@ -38,6 +38,8 @@
          # Termination/detection piggybacked on the last get_observation() response,
          # consumed by get_info_for_step() so it needs no separate round-trip.
          self._last_info = None
 +        self.motion_enabled = True  # insert-real-hook
++        self.scene_adjusted = False  # insert-real-hook
          # The accept server runs in a background thread and hands each incoming
          # connection to the calling loop via this condition/slot.
          self._server = None
-@@ -122,9 +123,10 @@
+@@ -122,9 +124,10 @@
                  pass
              self._server = None
  
@@ -233,7 +275,7 @@
              try:
                  conn = self._get_connection()
                  conn.send(self._packer.pack({"operation": operation, **request}))
-@@ -140,7 +142,7 @@
+@@ -140,7 +143,7 @@
              except _RETRY_EXC as e:
                  last_exc = e
                  self._close_connection()
@@ -242,7 +284,7 @@
                      logging.debug(
                          "EnvClient %s connection dropped (attempt %s), re-accepting...",
                          operation, attempt + 1,
-@@ -168,9 +170,11 @@
+@@ -168,9 +171,11 @@
          response = self._call_operation("reset", {"env_id": env_id})
          return response["observation"], response["done"]
  
@@ -256,16 +298,34 @@
          real_action = np.array(response.get("action", action))
          action_type = response.get("action_type", "policy")
          return real_action, action_type
-@@ -180,6 +184,8 @@
+@@ -180,6 +185,10 @@
          response = self._call_operation("get_observation", {"env_id": env_id})
          # Termination/detection is piggybacked on the obs response (server computes it on
          # the same frame). Cache it so get_info_for_step needs no separate round-trip.
 +        if "motion_enabled" in response:  # insert-real-hook
 +            self.motion_enabled = bool(response["motion_enabled"])
++        if "scene_adjusted" in response:  # insert-real-hook
++            self.scene_adjusted = bool(response["scene_adjusted"])
          if "done" in response:
              self._last_info = (
                  response["done"], response["success"],
-@@ -216,6 +222,7 @@
+@@ -204,6 +213,15 @@
+         response = self._call_operation("render", {"env_id": env_id})
+         return np.asarray(response["frame"])
+ 
++    def release_policy(self, env_id: str) -> dict:
++        """Insert: arm policy motion only after the learner update has finished."""
++        response = self._call_operation("release_policy", {"env_id": env_id}, retry=False)  # insert-real-hook
++        if "motion_enabled" in response:
++            self.motion_enabled = bool(response["motion_enabled"])
++        if "scene_adjusted" in response:
++            self.scene_adjusted = bool(response["scene_adjusted"])
++        return response
++
+ 
+ class EnvClientWrapper:
+     """Gym-like interface around EnvClient."""
+@@ -216,6 +234,7 @@
          self.client = EnvClient(host=host, port=port)
          self.env_id, self.task_description = self.client.create_env(env_creation_request)
          self.env_creation_request = env_creation_request
@@ -273,7 +333,7 @@
  
      def _call(self, op_name: str, thunk):
          """Run an op; if the server returns an error, recreate env + reset, then retry."""
-@@ -250,9 +257,12 @@
+@@ -250,9 +269,12 @@
          observation, _ = self._call("reset", lambda: self.client.reset(self.env_id))
          return observation
  

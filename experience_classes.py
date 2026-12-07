@@ -27,6 +27,107 @@ def chronological_indices(size, capacity, insert_index):
     ))
 
 
+def _critic_window_fits(window, nxt, dones, segments, capacity):
+    """An 8-step critic/edit window plus the bootstrap state after it."""
+    start = int(window[0])
+    n_step = int(len(window))
+    if any(int((start + step) % capacity) != int(window[step]) for step in range(n_step)):
+        return False
+    if int((start + n_step) % capacity) != int(nxt):
+        return False
+    if np.any(dones[window[:-1]]):
+        return False
+    if segments is not None:
+        if np.any(segments[window] != segments[start]):
+            return False
+        # A non-terminal window cannot bootstrap from another segment.
+        if int(segments[int(nxt)]) != int(segments[start]) and not bool(dones[int(window[-1])]):
+            return False
+    return True
+
+
+def _vla_chunk_fits(chrono, pos, dones, segments, actions, horizon, capacity):
+    """Sixteen supervised actions, padded once the segment or the episode ends.
+
+    The stored tail must be a repeat of the last in-segment action. A later
+    segment's action is not a valid pad.
+    """
+    if pos >= len(chrono):
+        return False
+    start = int(chrono[pos])
+    prefix = 1
+    for step in range(1, int(horizon)):
+        if pos + step >= len(chrono):
+            break
+        prev = int(chrono[pos + step - 1])
+        nxt = int(chrono[pos + step])
+        if int((prev + 1) % capacity) != nxt:
+            break
+        if bool(dones[prev]):
+            break
+        if segments is not None and int(segments[nxt]) != int(segments[start]):
+            break
+        prefix += 1
+    if prefix >= int(horizon):
+        return True
+    chunk = np.asarray(actions[start])
+    if chunk.shape[0] < int(horizon):
+        return False
+    return bool(np.allclose(chunk[prefix:int(horizon)], chunk[prefix - 1]))
+
+
+def hold_splits_segment(state_now, hold_baseline, scene_adjusted):
+    """Split after a hold only if the pause itself changed the arm, or the scene was marked.
+
+    ``hold_baseline`` is the observation when the hold started, not the state
+    from before the previous action.
+    """
+    if scene_adjusted:
+        return True
+    if hold_baseline is None:
+        return False
+    state_now = np.asarray(state_now, dtype=np.float64).reshape(-1)
+    hold_baseline = np.asarray(hold_baseline, dtype=np.float64).reshape(-1)
+    if state_now.shape != hold_baseline.shape:
+        return False
+    return bool(
+        np.max(np.abs(state_now[:6] - hold_baseline[:6])) > np.deg2rad(1.0)
+        or abs(float(state_now[6]) - float(hold_baseline[6])) > 0.5
+    )
+
+
+def continuous_starts(
+    dones, segment_id, actions, size, capacity, insert_index, horizon, need_next,
+):
+    """Starts every sampler may use.
+
+    ``need_next`` is the critic and edit rule: ``horizon`` actions and one real
+    following state, all on one segment unless the window itself ends the episode.
+    Without it, the VLA rule allows a shorter prefix and checks the padding.
+    """
+    dones = np.asarray(dones, dtype=bool)
+    horizon = int(horizon)
+    capacity = int(capacity)
+    chrono = chronological_indices(size, capacity, insert_index)
+    segments = None if segment_id is None else np.asarray(segment_id)
+    starts = []
+    if need_next:
+        if horizon < 2 or len(chrono) < horizon + 1:
+            return np.zeros((0,), dtype=np.int64)
+        for offset in range(len(chrono) - horizon):
+            window = chrono[offset:offset + horizon]
+            nxt = int(chrono[offset + horizon])
+            if _critic_window_fits(window, nxt, dones, segments, capacity):
+                starts.append(int(window[0]))
+    else:
+        if horizon < 1 or len(chrono) < 1:
+            return np.zeros((0,), dtype=np.int64)
+        for pos in range(len(chrono)):
+            if _vla_chunk_fits(chrono, pos, dones, segments, actions, horizon, capacity):
+                starts.append(int(chrono[pos]))
+    return np.asarray(starts, dtype=np.int64)
+
+
 def valid_window_starts(
     dones, is_expert, is_hil, is_success, size, capacity, insert_index, n_step, segment_id=None,
 ):
@@ -45,19 +146,9 @@ def valid_window_starts(
     for offset in range(len(chrono) - n_step):
         window = chrono[offset:offset + n_step]
         nxt = int(chrono[offset + n_step])
+        if not _critic_window_fits(window, nxt, dones, segments, capacity):
+            continue
         start = int(window[0])
-        if any(int((start + step) % capacity) != int(window[step]) for step in range(n_step)):
-            continue
-        if int((start + n_step) % capacity) != nxt:
-            continue
-        if np.any(dones[window[:-1]]):
-            continue
-        if segments is not None:
-            if np.any(segments[window] != segments[start]):
-                continue
-            # A non-terminal window cannot bootstrap from another segment.
-            if segments[nxt] != segments[start] and not bool(dones[window[-1]]):
-                continue
         if np.all(is_expert[window]):
             pools["expert"].append(start)
         elif np.any(is_hil[window] & ~is_expert[window]):

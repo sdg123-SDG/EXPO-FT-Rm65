@@ -92,6 +92,14 @@ def handle(request, arm):
     if op == "reset":
         header, payload = arm.call("reset", timeout=None)
         return dict(observation=_observation(header, payload), done=False)
+    if op == "release_policy":
+        header, payload = arm.call("release", timeout=5)
+        return dict(
+            observation=_observation(header, payload),
+            done=bool(header.get("done", False)),
+            motion_enabled=bool(header.get("motion_enabled", False)),
+            scene_adjusted=bool(header.get("scene_adjusted", False)),
+        )
     if op == "step":
         mode = request.get("mode", CONTROL_HOLD)
         if mode == CONTROL_POLICY:
@@ -119,6 +127,7 @@ def handle(request, arm):
             reward=float(header["reward"]),
             mask=float(header["mask"]),
             motion_enabled=bool(header.get("motion_enabled", False)),
+            scene_adjusted=bool(header.get("scene_adjusted", False)),
         )
         if op == "get_observation":
             body["observation"] = _observation(header, payload)

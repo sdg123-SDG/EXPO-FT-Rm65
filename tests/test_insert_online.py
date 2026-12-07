@@ -15,7 +15,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from load_insert_demos import load_insert_demos
-from experience_classes import CLASS_ORDER, draw_stratified, valid_window_starts
+from experience_classes import (
+    CLASS_ORDER,
+    continuous_starts,
+    draw_stratified,
+    hold_splits_segment,
+    valid_window_starts,
+)
 from protocol import clip_joint_command, pack_images, pad_square, recv_frame, send_frame, unpack_images
 
 DATASET = Path("/root/disk/Residual-RL/EXPO-FT-libero90-task1/data/hf_lerobot/local/insert_gripper_direction")
@@ -269,6 +275,123 @@ def test_next_state_and_segment_boundary():
     assert terminal["expert"] == [0]
 
 
+def test_continuity_reaches_every_sampler_rule():
+    dones = np.zeros(8, dtype=bool)
+    segments = np.zeros(8, dtype=np.int32)
+    segments[4:] = 1
+    actions = np.zeros((8, 4, 2), dtype=np.float32)
+    for row in range(8):
+        actions[row, :, 0] = row
+    # Prefix 0..3 is one segment. The stored tail repeats the last in-segment action.
+    actions[0, 3, 0] = 3
+    actions[0, :3, 0] = [0, 1, 2]
+    critic = continuous_starts(dones, segments, actions, 8, 8, 0, 4, need_next=True)
+    assert 0 not in critic.tolist()
+    segments[:] = 0
+    dones[3] = True
+    critic = continuous_starts(dones, segments, actions, 8, 8, 0, 4, need_next=True)
+    assert critic.tolist() == [0]
+    segments[:] = 0
+    segments[3:] = 1
+    dones[:] = False
+    actions[0, :] = 0
+    actions[0, 0, 0] = 0
+    actions[0, 1, 0] = 1
+    actions[0, 2, 0] = 2
+    actions[0, 3, 0] = 2
+    assert 0 in continuous_starts(dones, segments, actions, 8, 8, 0, 4, need_next=False).tolist()
+    actions[0, 3, 0] = 9
+    assert 0 not in continuous_starts(dones, segments, actions, 8, 8, 0, 4, need_next=False).tolist()
+    baseline = np.zeros(7)
+    assert hold_splits_segment(baseline, baseline, False) is False
+    moved = baseline.copy()
+    moved[0] = np.deg2rad(2.0)
+    assert hold_splits_segment(moved, baseline, False) is True
+    assert hold_splits_segment(baseline, baseline, True) is True
+    assert hold_splits_segment(moved, None, False) is False
+
+
+def test_stop_and_gripper_must_be_accepted():
+    from agx_robot import RobotCore
+
+    class Link:
+        def __init__(self, stop_reply, gripper_reply):
+            self.stop_reply = stop_reply
+            self.gripper_reply = gripper_reply
+            self.sent = []
+
+        def rpc(self, payload, timeout_s=1.0):
+            if payload["command"] == "set_arm_stop":
+                if isinstance(self.stop_reply, Exception):
+                    raise self.stop_reply
+                return self.stop_reply
+            return self.gripper_reply
+
+        def send_stream(self, payload, timeout_s=0.05):
+            self.sent.append(payload)
+
+    refused = RobotCore(dry=False)
+    refused.link = Link({"command": "set_arm_stop", "set_arm_stop": False}, {})
+    try:
+        refused.reset()
+        raise AssertionError("reset continued after a refused stop")
+    except RuntimeError:
+        pass
+    assert refused.stop_confirmed is False and refused.learner_released is False
+    try:
+        refused.release_learner()
+        raise AssertionError("release enabled motion without a confirmed stop")
+    except RuntimeError:
+        pass
+
+    gripper = RobotCore(dry=False)
+    gripper.link = Link(
+        {"command": "set_arm_stop", "set_arm_stop": True},
+        {"command": "set_gripper_pick_on", "state": False},
+    )
+    assert gripper._set_gripper_unlocked(1.0) is False
+    assert gripper.gripper == -1.0 and gripper.gripper_confirmed is False
+    gripper.link.gripper_reply = {"command": "set_gripper_pick_on", "state": True}
+    assert gripper._set_gripper_unlocked(1.0) is True
+    assert gripper.gripper == 1.0 and gripper.gripper_confirmed is True
+    gripper.gripper_confirmed = False
+    gripper.link.gripper_reply = {"command": "set_gripper_pick_on", "state": False}
+    gripper._measured_deg_unlocked = lambda: gripper._q_deg.copy()
+    assert gripper._execute_policy_unlocked([0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]) is None
+    assert gripper.link.sent == []
+
+
+def test_learner_wait_is_not_a_disconnect():
+    port = 18193
+    env = os.environ.copy()
+    env["INSERT_LINK_TIMEOUT_S"] = "1"
+    env["INSERT_HOLD_FOR_LEARNER"] = "1"
+    process = subprocess.Popen(
+        [str(PYTHON), str(ROOT / "agx_robot.py"), "--dry-robot", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+        env=env,
+    )
+    try:
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        waiting, _ = recv_frame(sock)
+        assert waiting["motion_enabled"] is False and waiting["learner_released"] is False
+        time.sleep(2.5)
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
+        held, _ = recv_frame(sock)
+        assert held["action_type"] == "hold"
+        send_frame(sock, {"op": "status"})
+        status, _ = recv_frame(sock)
+        assert status["episode_closed"] is False and status["learner_released"] is False and status["stop_confirmed"] is True
+        send_frame(sock, {"op": "release"})
+        released, _ = recv_frame(sock)
+        assert released["motion_enabled"] is True and released["learner_released"] is True
+        sock.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def test_idle_link_revokes_motion():
     port = 18194
     env = os.environ.copy()
@@ -381,5 +504,8 @@ if __name__ == "__main__":
     test_next_state_and_segment_boundary()
     test_gripper_timeout_does_not_change_state()
     test_label_exits_drag_and_disconnect_revokes()
+    test_continuity_reaches_every_sampler_rule()
+    test_stop_and_gripper_must_be_accepted()
+    test_learner_wait_is_not_a_disconnect()
     test_idle_link_revokes_motion()
     print("insert online checks passed")

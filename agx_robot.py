@@ -46,6 +46,27 @@ LOOPBACK = {"127.0.0.1", "::1"}
 LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 
 
+def _stop_reply_accepted(reply):
+    if not isinstance(reply, dict):
+        return False
+    if reply.get("status") in {"false", False, "error"}:
+        return False
+    if reply.get("set_arm_stop") is False:
+        return False
+    return reply.get("set_arm_stop") is True or reply.get("command") == "set_arm_stop"
+
+
+def _gripper_reply_accepted(reply, command):
+    """state=True accepts the command. It does not mean the fingers have finished."""
+    if not isinstance(reply, dict):
+        return False
+    if reply.get("status") in {"false", False, "error"}:
+        return False
+    if reply.get("state") is not True:
+        return False
+    return reply.get("command") in {command, "set_gripper", "set_gripper_position", "set_gripper_pick_on"}
+
+
 class RobotCore:
     def __init__(self, dry):
         self.dry = dry
@@ -62,6 +83,12 @@ class RobotCore:
         self.gripper = -1.0
         self.gripper_confirmed = False
         self.stop_requested = False
+        self.stop_confirmed = True
+        self.scene_ready = False
+        self.scene_adjusted = False
+        # Real episodes stay disabled until the learner finishes its update.
+        self.learner_released = True
+        self.require_learner_release = (not dry) or os.environ.get("INSERT_HOLD_FOR_LEARNER") == "1"
         self.last_rx = time.monotonic()
         self.link = None
         self.cameras = None
@@ -103,17 +130,37 @@ class RobotCore:
         if key == "t":
             self._toggle_drag()
             return
+        if key == "a":
+            with self.command_lock:
+                self.scene_adjusted = True
+            print("[agx] scene marked adjusted", flush=True)
+            return
         if key in {"o", "c"}:
             self._set_gripper(-1.0 if key == "o" else 1.0)
             return
         with self.command_lock:
             if key == "r" and self.waiting_reset:
-                self.clutch = True
+                if not self.stop_confirmed:
+                    print("[agx] reset refused; set_arm_stop was not confirmed", flush=True)
+                    return
                 self.ready = True
-                print("[agx] reset accepted, policy motion armed", flush=True)
-            elif key == "g" and not self.waiting_reset and not self.episode_closed:
-                self.clutch = not self.clutch
-                print(f"[agx] clutch {'ON' if self.clutch else 'OFF'}", flush=True)
+                self.scene_ready = True
+                self.learner_released = False
+                self.clutch = False
+                print("[agx] scene accepted; policy stays disabled until the learner finishes", flush=True)
+            elif key == "g" and not self.waiting_reset and not self.episode_closed and self.learner_released:
+                if self.clutch:
+                    if not self._request_controller_stop_unlocked():
+                        self._fault_unlocked("pause stop was not confirmed")
+                        print(f"[agx] {self.fault}", flush=True)
+                        return
+                    self.clutch = False
+                    print("[agx] clutch OFF", flush=True)
+                elif self.stop_confirmed and self.fault is None:
+                    self.clutch = True
+                    print("[agx] clutch ON", flush=True)
+                else:
+                    print("[agx] pause stays on; stop was not confirmed", flush=True)
             elif key in {"s", "f"} and not self.waiting_reset:
                 self._end_episode_unlocked(key)
 
@@ -122,23 +169,38 @@ class RobotCore:
             self._leave_drag_unlocked()
             if self.drag:
                 raise RuntimeError(self.fault or "drag teach is still active")
-            self._request_controller_stop_unlocked()
+            if not self._request_controller_stop_unlocked():
+                self.fault = "set_arm_stop was not confirmed"
+                self.episode_closed = True
+                self.clutch = False
+                self.learner_released = False
+                raise RuntimeError(self.fault)
             self.replan_hold = False
             self.latch = None
             self.fault = None
             self.episode_closed = False
-            self.stop_requested = False
             self.ready = False
+            self.scene_ready = False
+            self.scene_adjusted = False
+            self.learner_released = False
             self.waiting_reset = True
-            self.clutch = self.dry
-        self._set_gripper(-1.0)
+            self.clutch = False
+        if not self._set_gripper(-1.0):
+            with self.command_lock:
+                self.fault = "gripper open was not confirmed at reset"
+                self.episode_closed = True
+                self.learner_released = False
+            raise RuntimeError(self.fault)
         if self.dry:
             with self.command_lock:
                 self.ready = True
-                self.clutch = True
+                self.scene_ready = True
                 self.waiting_reset = False
+                if not self.require_learner_release:
+                    self.learner_released = True
+                    self.clutch = True
             return self.observe()
-        print("[agx] 摆好零件后按 r 开始。回合中 g 暂停，t 拖动示教，s 成功，f 失败，o 张开，c 闭合。", flush=True)
+        print("[agx] 摆好零件后按 r。学习者更新结束后才允许策略运动。回合中 g 暂停，t 拖动示教，a 标记场景被挪动，s 成功，f 失败，o 张开，c 闭合。", flush=True)
         while True:
             with self.command_lock:
                 if self.ready:
@@ -157,6 +219,9 @@ class RobotCore:
                 self._end_episode_unlocked("s" if success else "f")
                 self.latch = None
             motion_enabled = self._motion_enabled_unlocked()
+            scene_adjusted = self.scene_adjusted
+            stop_confirmed = self.stop_confirmed
+            learner_released = self.learner_released
         reward = 1.0 if success else 0.0
         mask = 0.0 if done else 1.0
         header = dict(
@@ -168,8 +233,27 @@ class RobotCore:
             reward=reward,
             mask=mask,
             motion_enabled=motion_enabled,
+            scene_adjusted=scene_adjusted,
+            stop_confirmed=stop_confirmed,
+            learner_released=learner_released,
         )
         return header, pack_images(image, wrist)
+
+    def release_learner(self):
+        """Enable policy motion after the scene is ready and the learner has finished."""
+        with self.command_lock:
+            if (
+                self.fault is not None
+                or self.drag
+                or self.episode_closed
+                or not self.stop_confirmed
+                or not self.scene_ready
+            ):
+                raise RuntimeError("policy motion stays disabled")
+            self.learner_released = True
+            self.clutch = True
+            print("[agx] learner finished; policy motion enabled", flush=True)
+        return self.observe()
 
     def step(self, action, mode):
         """POLICY moves. HOLD and a closed episode never send a joint target."""
@@ -194,6 +278,9 @@ class RobotCore:
                 self._fault_unlocked(f"policy command refused: {exc}")
                 print(f"[agx] {self.fault}", flush=True)
                 return self._cached_pose_unlocked(), CONTROL_HOLD
+            if executed is None:
+                return self._pose_unlocked(), CONTROL_HOLD
+            self.scene_adjusted = False
             return executed, CONTROL_POLICY
 
     def revoke(self, reason):
@@ -215,11 +302,19 @@ class RobotCore:
                 self._q_deg = self._q_deg + np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0])
             if not self.drag:
                 return self._pose_unlocked(), CONTROL_HOLD
+            self.scene_adjusted = False
             return self._pose_unlocked(), CONTROL_HUMAN
 
     def _consume_replan_hold(self):
         with self.command_lock:
-            if self.replan_hold and not self.episode_closed and self.fault is None and self.latch not in {"s", "f"}:
+            if (
+                self.replan_hold
+                and not self.episode_closed
+                and self.fault is None
+                and self.latch not in {"s", "f"}
+                and self.stop_confirmed
+                and self.learner_released
+            ):
                 self.replan_hold = False
                 self.clutch = True
                 print("[agx] hold confirmed, policy may replan", flush=True)
@@ -232,6 +327,8 @@ class RobotCore:
             or self.drag
             or self.replan_hold
             or not self.clutch
+            or not self.learner_released
+            or not self.stop_confirmed
             or self.waiting_reset
         )
 
@@ -242,8 +339,9 @@ class RobotCore:
         intent = self.gripper if abs(float(command[6])) < 1e-3 else gripper_intent(command[6])
         current = self._measured_deg_unlocked()
         commanded = clip_joint_command(current, command[:6], MAX_JOINT_STEP_DEG)
+        if not self._set_gripper_unlocked(intent):
+            return None
         self._send_joints_unlocked(commanded)
-        self._set_gripper_unlocked(intent)
         return np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
 
     def _end_episode_unlocked(self, key):
@@ -277,18 +375,28 @@ class RobotCore:
             print(f"[agx] {self.fault}", flush=True)
 
     def _request_controller_stop_unlocked(self):
-        """Ask the controller to stop. This is not a field-verified physical stop."""
+        """Ask the controller to stop. A reply is not a field-verified physical stop."""
         self.stop_requested = True
+        self.stop_confirmed = False
         if self.dry or self.link is None:
-            return
+            self.stop_confirmed = True
+            return True
         try:
-            self.link.rpc({"command": "set_arm_stop"}, timeout_s=1.0)
+            reply = self.link.rpc({"command": "set_arm_stop"}, timeout_s=1.0)
         except Exception as exc:
             print(f"[agx] set_arm_stop was not confirmed: {exc}", flush=True)
+            return False
+        if not _stop_reply_accepted(reply):
+            print(f"[agx] set_arm_stop was not confirmed: {reply}", flush=True)
+            return False
+        self.stop_confirmed = True
+        return True
 
     def _motion_enabled_unlocked(self):
         return bool(
             self.clutch
+            and self.learner_released
+            and self.stop_confirmed
             and not self.drag
             and not self.replan_hold
             and not self.episode_closed
@@ -350,7 +458,7 @@ class RobotCore:
 
     def _set_gripper(self, intent):
         with self.command_lock:
-            self._set_gripper_unlocked(intent)
+            return self._set_gripper_unlocked(intent)
 
     def _set_gripper_unlocked(self, intent):
         intent = gripper_intent(intent)
@@ -365,12 +473,16 @@ class RobotCore:
         else:
             payload = {"command": "set_gripper_position", "position": OPEN_POSITION, "block": False}
         try:
-            # Acks are often slower than one control tick. Wait for this change,
-            # but keep the last confirmed gripper if the controller does not answer.
-            self.link.rpc(payload, timeout_s=1.0)
+            # Acks are often slower than one control tick. state=True means the
+            # controller accepted the command, not that the fingers have finished.
+            reply = self.link.rpc(payload, timeout_s=1.0)
         except TimeoutError:
             self.gripper_confirmed = False
             print("[agx] gripper command was not confirmed", flush=True)
+            return False
+        if not _gripper_reply_accepted(reply, payload["command"]):
+            self.gripper_confirmed = False
+            print(f"[agx] gripper command was not accepted: {reply}", flush=True)
             return False
         self.gripper = intent
         self.gripper_confirmed = True
@@ -383,6 +495,10 @@ class RobotCore:
                 return
             starting = not self.drag
             if starting:
+                if not self._request_controller_stop_unlocked():
+                    self._fault_unlocked("stop before drag-teach was not confirmed")
+                    print(f"[agx] {self.fault}", flush=True)
+                    return
                 self._start_drag_unlocked()
                 self.drag = True
                 self.clutch = False
@@ -536,9 +652,9 @@ def _watch_link(robot, conn, accepted):
         if accepted.get("done") or not accepted["ok"]:
             continue
         with robot.command_lock:
-            waiting = robot.waiting_reset
+            quiet = robot.waiting_reset or not robot.learner_released
             idle = time.monotonic() - robot.last_rx
-        if waiting or idle <= LINK_TIMEOUT_S:
+        if quiet or idle <= LINK_TIMEOUT_S:
             continue
         print("[agx] rollout link idle; revoking motion", flush=True)
         robot.revoke("rollout link idle")
@@ -554,6 +670,10 @@ def _serve_connection(robot, conn, peer, accepted):
         try:
             header, _payload = recv_frame(conn)
         except TimeoutError:
+            with robot.command_lock:
+                quiet = robot.waiting_reset or not robot.learner_released
+            if quiet:
+                continue
             print("[agx] rollout recv timed out", flush=True)
             return
         robot.last_rx = time.monotonic()
@@ -569,6 +689,13 @@ def _serve_connection(robot, conn, peer, accepted):
             send_frame(conn, {"status": "success"})
         elif op == "reset":
             obs_header, images = robot.reset()
+            send_frame(conn, obs_header, images)
+        elif op == "release":
+            try:
+                obs_header, images = robot.release_learner()
+            except RuntimeError as exc:
+                send_frame(conn, {"status": "error", "message": str(exc)})
+                continue
             send_frame(conn, obs_header, images)
         elif op == "observe":
             obs_header, images = robot.observe()
@@ -590,6 +717,8 @@ def _serve_connection(robot, conn, peer, accepted):
                     "drag": robot.drag,
                     "episode_closed": robot.episode_closed,
                     "stop_requested": robot.stop_requested,
+                    "stop_confirmed": robot.stop_confirmed,
+                    "learner_released": robot.learner_released,
                     "gripper": robot.gripper,
                     "gripper_confirmed": robot.gripper_confirmed,
                 }

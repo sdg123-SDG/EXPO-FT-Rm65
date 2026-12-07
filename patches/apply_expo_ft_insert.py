@@ -197,14 +197,18 @@ def patch_env(path: Path) -> None:
         "        )  # insert-real-hook\n",
         "env step mode",
     )
-    _replace(
-        path,
-        "        if \"done\" in response:\n",
-        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
-        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
-        "        if \"done\" in response:\n",
-        "env cache motion_enabled",
-    )
+    text = path.read_text(encoding="utf-8")
+    if 'self.motion_enabled = bool(response["motion_enabled"])' in text:
+        print("[patch] env cache motion_enabled already applied")
+    else:
+        _replace(
+            path,
+            "        if \"done\" in response:\n",
+            "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+            "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+            "        if \"done\" in response:\n",
+            "env cache motion_enabled",
+        )
     _replace(
         path,
         "        self.env_creation_request = env_creation_request\n",
@@ -309,6 +313,147 @@ def patch_segment_and_terminal(path: Path) -> None:
     )
 
 
+def patch_sampling_continuity(path: Path) -> None:
+    _replace(
+        path,
+        "            max_start = len(self) - n_step\n"
+        "            if hil_only:\n",
+        "            max_start = len(self) - n_step\n"
+        "            _continuous = None\n"
+        "            if getattr(self, \"enforce_segment_continuity\", False):  # insert-real-hook\n"
+        "                from experience_classes import continuous_starts\n"
+        "                _continuous = continuous_starts(\n"
+        "                    self.dataset_dict[\"dones\"],\n"
+        "                    self.dataset_dict[\"segment_id\"],\n"
+        "                    self.dataset_dict[\"actions\"],\n"
+        "                    len(self),\n"
+        "                    self._capacity,\n"
+        "                    self._insert_index,\n"
+        "                    int(self._action_horizon) if success_only else int(n_step),\n"
+        "                    need_next=not success_only,\n"
+        "                )\n"
+        "                _continuous = _continuous[_continuous < max_start]\n"
+        "            if hil_only:\n",
+        "replay continuity candidate set",
+    )
+    _replace(
+        path,
+        "                if len(eligible_indices) == 0:\n"
+        "                    raise ValueError(\n"
+        "                        \"No HIL-annotated action chunks available for hil_only sampling.\"\n"
+        "                    )\n",
+        "                if _continuous is not None:  # insert-real-hook\n"
+        "                    eligible_indices = np.intersect1d(eligible_indices, _continuous)\n"
+        "                if len(eligible_indices) == 0:\n"
+        "                    raise ValueError(\n"
+        "                        \"No HIL-annotated action chunks available for hil_only sampling.\"\n"
+        "                    )\n",
+        "replay continuity hil filter",
+    )
+    _replace(
+        path,
+        "                eligible_indices = np.flatnonzero(self.dataset_dict[\"is_success\"][:max_start])\n"
+        "                if len(eligible_indices) == 0:\n",
+        "                eligible_indices = np.flatnonzero(self.dataset_dict[\"is_success\"][:max_start])\n"
+        "                if _continuous is not None:  # insert-real-hook\n"
+        "                    eligible_indices = np.intersect1d(eligible_indices, _continuous)\n"
+        "                if len(eligible_indices) == 0:\n",
+        "replay continuity success filter",
+    )
+    _replace(
+        path,
+        "            else:\n"
+        "                indices = jax.random.randint(\n"
+        "                    key, (batch_size,), minval=0, maxval=max_start\n"
+        "                )\n",
+        "            else:\n"
+        "                if _continuous is not None:  # insert-real-hook\n"
+        "                    if len(_continuous) == 0:\n"
+        "                        raise ValueError(\"No continuous critic windows are available.\")\n"
+        "                    sampled_positions = jax.random.randint(\n"
+        "                        key, (batch_size,), minval=0, maxval=len(_continuous)\n"
+        "                    )\n"
+        "                    indices = _continuous[np.asarray(sampled_positions)]\n"
+        "                else:\n"
+        "                    indices = jax.random.randint(\n"
+        "                        key, (batch_size,), minval=0, maxval=max_start\n"
+        "                    )\n",
+        "replay continuity uniform filter",
+    )
+    _replace(
+        path,
+        "        jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}\n",
+        "        if explicit_indices and getattr(self, \"enforce_segment_continuity\", False):  # insert-real-hook\n"
+        "            from experience_classes import continuous_starts\n"
+        "            _ok = continuous_starts(\n"
+        "                self.dataset_dict[\"dones\"],\n"
+        "                self.dataset_dict[\"segment_id\"],\n"
+        "                self.dataset_dict[\"actions\"],\n"
+        "                len(self),\n"
+        "                self._capacity,\n"
+        "                self._insert_index,\n"
+        "                int(n_step),\n"
+        "                need_next=True,\n"
+        "            )\n"
+        "            if np.any(~np.isin(indices, _ok)):\n"
+        "                raise ValueError(\"sample_jax indices leave the continuous critic windows\")\n"
+        "        jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}\n",
+        "replay continuity explicit indices",
+    )
+
+
+def patch_release_and_scene(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    duplicate = (
+        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+        "        if \"scene_adjusted\" in response:  # insert-real-hook\n"
+        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n"
+        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+    )
+    single = (
+        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+        "        if \"scene_adjusted\" in response:  # insert-real-hook\n"
+        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n"
+    )
+    if duplicate in text:
+        path.write_text(text.replace(duplicate, single, 1), encoding="utf-8")
+        print("[patch] env cache motion_enabled deduped")
+    _replace(
+        path,
+        "        self.motion_enabled = True  # insert-real-hook\n",
+        "        self.motion_enabled = True  # insert-real-hook\n"
+        "        self.scene_adjusted = False  # insert-real-hook\n",
+        "env scene adjusted flag",
+    )
+    _replace(
+        path,
+        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n",
+        "        if \"motion_enabled\" in response:  # insert-real-hook\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+        "        if \"scene_adjusted\" in response:  # insert-real-hook\n"
+        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n",
+        "env cache scene adjusted",
+    )
+    _replace(
+        path,
+        "        return np.asarray(response[\"frame\"])\n\n\nclass EnvClientWrapper:\n",
+        "        return np.asarray(response[\"frame\"])\n\n"
+        "    def release_policy(self, env_id: str) -> dict:\n"
+        "        \"\"\"Insert: arm policy motion only after the learner update has finished.\"\"\"\n"
+        "        response = self._call_operation(\"release_policy\", {\"env_id\": env_id}, retry=False)  # insert-real-hook\n"
+        "        if \"motion_enabled\" in response:\n"
+        "            self.motion_enabled = bool(response[\"motion_enabled\"])\n"
+        "        if \"scene_adjusted\" in response:\n"
+        "            self.scene_adjusted = bool(response[\"scene_adjusted\"])\n"
+        "        return response\n\n\nclass EnvClientWrapper:\n",
+        "env release policy",
+    )
+
+
 def main() -> None:
     replay = ROOT / "expo_ft" / "data" / "replay_buffer.py"
     learner = ROOT / "expo_ft" / "agents" / "alg" / "expo_ft.py"
@@ -322,8 +467,10 @@ def main() -> None:
             print(f"[patch] backed up {backup.name}")
     patch_replay(replay)
     patch_segment_and_terminal(replay)
+    patch_sampling_continuity(replay)
     patch_learner(learner)
     patch_env(env)
+    patch_release_and_scene(env)
     print("[patch] insert hooks ready")
 
 
