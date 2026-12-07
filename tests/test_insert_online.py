@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -244,6 +245,116 @@ def test_four_class_windows_and_wrap():
     assert wrapped["expert"] == [] or all(start >= 8 for start in wrapped["expert"])
 
 
+def test_next_state_and_segment_boundary():
+    dones = np.zeros(6, dtype=bool)
+    expert = np.ones(6, dtype=bool)
+    hil = np.zeros(6, dtype=bool)
+    success = np.ones(6, dtype=bool)
+    empty = valid_window_starts(dones, expert, hil, success, 4, 8, 0, 4)
+    assert all(len(empty[name]) == 0 for name in CLASS_ORDER)
+    dones[4] = True
+    segment = np.zeros(6, dtype=np.int32)
+    one = valid_window_starts(dones, expert, hil, success, 5, 8, 0, 4, segment)
+    assert one["expert"] == [0]
+    segment[3] = 1
+    split = valid_window_starts(dones, expert, hil, success, 5, 8, 0, 4, segment)
+    assert split["expert"] == []
+    segment[:] = 0
+    segment[4] = 1
+    dones[:] = False
+    crossed = valid_window_starts(dones, expert, hil, success, 6, 8, 0, 4, segment)
+    assert crossed["expert"] == []
+    dones[3] = True
+    terminal = valid_window_starts(dones, expert, hil, success, 6, 8, 0, 4, segment)
+    assert terminal["expert"] == [0]
+
+
+def test_idle_link_revokes_motion():
+    port = 18194
+    env = os.environ.copy()
+    env["INSERT_LINK_TIMEOUT_S"] = "1"
+    process = subprocess.Popen(
+        [str(PYTHON), str(ROOT / "agx_robot.py"), "--dry-robot", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+        env=env,
+    )
+    try:
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "operator", "key": "t"})
+        recv_frame(sock)
+        time.sleep(2.5)
+        sock.close()
+        sock = _connect(port)
+        send_frame(sock, {"op": "status"})
+        status, _ = recv_frame(sock)
+        assert status["drag"] is False and status["episode_closed"] is True and status["stop_requested"] is True
+        sock.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def test_gripper_timeout_does_not_change_state():
+    from agx_robot import RobotCore
+
+    class Link:
+        def __init__(self):
+            self.calls = 0
+
+        def rpc(self, payload, timeout_s=0.2):
+            self.calls += 1
+            raise TimeoutError("no ack")
+
+    robot = RobotCore(dry=False)
+    robot.link = Link()
+    assert robot._set_gripper_unlocked(1.0) is False
+    assert robot.gripper == -1.0 and robot.gripper_confirmed is False
+    assert robot._set_gripper_unlocked(1.0) is False
+    assert robot.link.calls == 2
+
+
+def test_label_exits_drag_and_disconnect_revokes():
+    port = 18195
+    env = os.environ.copy()
+    process = subprocess.Popen(
+        [str(PYTHON), str(ROOT / "agx_robot.py"), "--dry-robot", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+        env=env,
+    )
+    try:
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "operator", "key": "t"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "operator", "key": "s"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "status"})
+        status, _ = recv_frame(sock)
+        assert status["drag"] is False and status["stop_requested"] is True and status["episode_closed"] is True
+        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
+        stepped, _ = recv_frame(sock)
+        assert stepped["action_type"] == "hold"
+        sock.close()
+        sock = _connect(port)
+        send_frame(sock, {"op": "reset"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "operator", "key": "t"})
+        recv_frame(sock)
+        sock.close()
+        time.sleep(0.3)
+        sock = _connect(port)
+        send_frame(sock, {"op": "status"})
+        revoked, _ = recv_frame(sock)
+        assert revoked["drag"] is False and revoked["episode_closed"] is True
+        sock.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def _connect(port):
     deadline = time.time() + 10
     last = None
@@ -267,4 +378,8 @@ if __name__ == "__main__":
     test_hold_pause_teach_and_label()
     test_zero_target_does_not_move()
     test_four_class_windows_and_wrap()
+    test_next_state_and_segment_boundary()
+    test_gripper_timeout_does_not_change_state()
+    test_label_exits_drag_and_disconnect_revokes()
+    test_idle_link_revokes_motion()
     print("insert online checks passed")

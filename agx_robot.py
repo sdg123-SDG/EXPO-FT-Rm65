@@ -43,6 +43,7 @@ OPEN_POSITION = 1000
 PICK_SPEED = 500
 PICK_FORCE = 200
 LOOPBACK = {"127.0.0.1", "::1"}
+LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 
 
 class RobotCore:
@@ -59,6 +60,9 @@ class RobotCore:
         self.episode_closed = False
         self.fault = None
         self.gripper = -1.0
+        self.gripper_confirmed = False
+        self.stop_requested = False
+        self.last_rx = time.monotonic()
         self.link = None
         self.cameras = None
         self._q_deg = np.array([-6.41, -29.90, -31.74, 0.83, -96.71, -4.74], dtype=np.float64)
@@ -115,12 +119,15 @@ class RobotCore:
 
     def reset(self):
         with self.command_lock:
-            self._stop_drag_unlocked(required=False)
-            self.drag = False
+            self._leave_drag_unlocked()
+            if self.drag:
+                raise RuntimeError(self.fault or "drag teach is still active")
+            self._request_controller_stop_unlocked()
             self.replan_hold = False
             self.latch = None
             self.fault = None
             self.episode_closed = False
+            self.stop_requested = False
             self.ready = False
             self.waiting_reset = True
             self.clutch = self.dry
@@ -190,11 +197,12 @@ class RobotCore:
             return executed, CONTROL_POLICY
 
     def revoke(self, reason):
+        with self.command_lock:
+            if self.episode_closed and self.stop_requested and not self.drag:
+                return
         print(f"[agx] motion revoked: {reason}", flush=True)
         with self.command_lock:
             self._fault_unlocked(reason)
-            self._stop_drag_unlocked(required=False)
-            self.drag = False
 
     def _human_action(self):
         # One control period of hand motion, then the pose actually reached.
@@ -243,6 +251,8 @@ class RobotCore:
         self.episode_closed = True
         self.clutch = False
         self.replan_hold = False
+        self._leave_drag_unlocked()
+        self._request_controller_stop_unlocked()
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
     def _fault_unlocked(self, reason):
@@ -252,6 +262,29 @@ class RobotCore:
         self.replan_hold = False
         if self.latch is None:
             self.latch = "f"
+        self._leave_drag_unlocked()
+        self._request_controller_stop_unlocked()
+
+    def _leave_drag_unlocked(self):
+        if not self.drag and (self.dry or self.link is None):
+            self.drag = False
+            return
+        try:
+            self._stop_drag_unlocked(required=bool(self.drag) and not self.dry)
+            self.drag = False
+        except Exception as exc:
+            self.fault = f"drag teach did not exit: {exc}"
+            print(f"[agx] {self.fault}", flush=True)
+
+    def _request_controller_stop_unlocked(self):
+        """Ask the controller to stop. This is not a field-verified physical stop."""
+        self.stop_requested = True
+        if self.dry or self.link is None:
+            return
+        try:
+            self.link.rpc({"command": "set_arm_stop"}, timeout_s=1.0)
+        except Exception as exc:
+            print(f"[agx] set_arm_stop was not confirmed: {exc}", flush=True)
 
     def _motion_enabled_unlocked(self):
         return bool(
@@ -321,19 +354,27 @@ class RobotCore:
 
     def _set_gripper_unlocked(self, intent):
         intent = gripper_intent(intent)
-        if intent == self.gripper and not self.dry:
-            return
-        self.gripper = intent
         if self.dry or self.link is None:
-            return
+            self.gripper = intent
+            self.gripper_confirmed = True
+            return True
+        if intent == self.gripper and self.gripper_confirmed:
+            return True
         if intent > 0:
             payload = {"command": "set_gripper_pick_on", "speed": PICK_SPEED, "force": PICK_FORCE, "block": False}
         else:
             payload = {"command": "set_gripper_position", "position": OPEN_POSITION, "block": False}
         try:
-            self.link.rpc(payload, timeout_s=0.2)
+            # Acks are often slower than one control tick. Wait for this change,
+            # but keep the last confirmed gripper if the controller does not answer.
+            self.link.rpc(payload, timeout_s=1.0)
         except TimeoutError:
-            print("[agx] gripper command timed out; continuing", flush=True)
+            self.gripper_confirmed = False
+            print("[agx] gripper command was not confirmed", flush=True)
+            return False
+        self.gripper = intent
+        self.gripper_confirmed = True
+        return True
 
     def _toggle_drag(self):
         with self.command_lock:
@@ -470,25 +511,56 @@ def serve(robot, host, port):
         conn, addr = server.accept()
         tcp_nodelay(conn)
         print(f"[agx] rollout connected from {addr}", flush=True)
-        accepted = False
+        accepted = {"ok": False}
+        conn.settimeout(LINK_TIMEOUT_S)
+        watchdog = threading.Thread(
+            target=_watch_link, args=(robot, conn, accepted), daemon=True,
+        )
+        watchdog.start()
         try:
-            accepted = _serve_connection(robot, conn, addr)
-        except ConnectionError as exc:
+            _serve_connection(robot, conn, addr, accepted)
+        except (ConnectionError, TimeoutError, OSError) as exc:
             print(f"[agx] rollout connection closed: {exc}", flush=True)
         finally:
-            conn.close()
-            if accepted:
-                robot.revoke("rollout connection closed")
+            accepted["done"] = True
+            try:
+                conn.close()
+            finally:
+                if accepted["ok"]:
+                    robot.revoke("rollout connection closed")
 
 
-def _serve_connection(robot, conn, peer):
-    accepted = False
+def _watch_link(robot, conn, accepted):
+    while not accepted.get("done"):
+        time.sleep(min(1.0, LINK_TIMEOUT_S))
+        if accepted.get("done") or not accepted["ok"]:
+            continue
+        with robot.command_lock:
+            waiting = robot.waiting_reset
+            idle = time.monotonic() - robot.last_rx
+        if waiting or idle <= LINK_TIMEOUT_S:
+            continue
+        print("[agx] rollout link idle; revoking motion", flush=True)
+        robot.revoke("rollout link idle")
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return
+
+
+def _serve_connection(robot, conn, peer, accepted):
     while True:
-        header, _payload = recv_frame(conn)
+        try:
+            header, _payload = recv_frame(conn)
+        except TimeoutError:
+            print("[agx] rollout recv timed out", flush=True)
+            return
+        robot.last_rx = time.monotonic()
         if not _allowed(header, peer):
             send_frame(conn, {"status": "error", "message": "unauthorized"})
-            return accepted
-        accepted = True
+            return
+        accepted["ok"] = True
         op = header["op"]
         if op == "ping":
             send_frame(conn, {"status": "success", "prompt": PROMPT, "image_size": IMAGE_SIZE})
@@ -511,12 +583,22 @@ def _serve_connection(robot, conn, peer):
         elif op == "fault":
             robot.revoke(str(header.get("reason", "rollout fault")))
             send_frame(conn, {"status": "success"})
+        elif op == "status":
+            with robot.command_lock:
+                body = {
+                    "status": "success",
+                    "drag": robot.drag,
+                    "episode_closed": robot.episode_closed,
+                    "stop_requested": robot.stop_requested,
+                    "gripper": robot.gripper,
+                    "gripper_confirmed": robot.gripper_confirmed,
+                }
+            send_frame(conn, body)
         elif op == "close":
             send_frame(conn, {"status": "success"})
-            return accepted
+            return
         else:
             send_frame(conn, {"status": "error", "message": f"unknown op {op}"})
-    return accepted
 
 
 def main():

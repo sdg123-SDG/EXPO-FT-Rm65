@@ -1,30 +1,45 @@
 --- expo_ft/data/replay_buffer.py.pre_insert	2026-12-07 03:17:18.087617250 +0000
-+++ expo_ft/data/replay_buffer.py	2026-12-07 03:17:18.092242365 +0000
-@@ -176,6 +176,7 @@
++++ expo_ft/data/replay_buffer.py	2026-12-07 03:39:12.405849920 +0000
+@@ -176,6 +176,9 @@
              is_hil=np.empty((capacity,), dtype=bool),
              hil_chunk=np.empty((capacity,), dtype=bool),
              is_success=np.zeros((capacity,), dtype=bool),
 +            is_expert=np.zeros((capacity,), dtype=bool),  # insert-real-hook
++            segment_id=np.zeros((capacity,), dtype=np.int32),  # insert-real-hook
++            control_time=np.zeros((capacity,), dtype=np.float64),  # insert-real-hook
              episode_step=np.zeros((capacity,), dtype=np.int32),
          )
          super().__init__(dataset_dict)
-@@ -297,6 +298,7 @@
+@@ -297,6 +300,9 @@
              data_dict.get("hil_chunk", result["is_hil"]), dtype=bool
          )
          result["is_success"] = np.asarray(data_dict.get("is_success", False), dtype=bool)
 +        result["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)
++        result["segment_id"] = np.asarray(data_dict.get("segment_id", 0), dtype=np.int32)
++        result["control_time"] = np.asarray(data_dict.get("control_time", 0.0), dtype=np.float64)
          result["episode_step"] = np.asarray(data_dict.get("episode_step", 0), dtype=np.int32)
  
          return result
-@@ -315,6 +317,7 @@
+@@ -315,6 +321,9 @@
          obs_data_dict["is_hil"] = np.asarray(is_hil, dtype=bool)
          obs_data_dict["hil_chunk"] = np.asarray(is_hil, dtype=bool)
          obs_data_dict["is_success"] = np.asarray(data_dict.get("is_success", False), dtype=bool)
 +        obs_data_dict["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)  # insert-real-hook
++        obs_data_dict["segment_id"] = np.asarray(data_dict.get("segment_id", 0), dtype=np.int32)
++        obs_data_dict["control_time"] = np.asarray(data_dict.get("control_time", 0.0), dtype=np.float64)
          done = bool(data_dict["dones"])
          if self._prev_is_hil and not is_hil:
              self._ep_step_counter = 0  # post-override boot: the driver clears its prefix cache
-@@ -350,6 +353,7 @@
+@@ -335,6 +344,8 @@
+             prev_idx = (self._insert_index - action_idx) % self._capacity
+             if self.dataset_dict["dones"][prev_idx]:
+                 break
++            if int(self.dataset_dict["segment_id"][prev_idx]) != int(obs_data_dict["segment_id"]):  # insert-real-hook
++                break
+             self.dataset_dict["actions"][prev_idx, action_idx:] = np.tile(preprocessed_action[None, :], (self._action_horizon - action_idx, 1))
+             if is_hil:
+                 self.dataset_dict["hil_chunk"][prev_idx] = True
+@@ -350,6 +361,7 @@
              # Offline demos are treated as expert/HIL data for BC and success-only actor updates.
              transition_dict.setdefault("is_hil", True)
              transition_dict.setdefault("is_success", True)
@@ -32,7 +47,7 @@
              self.insert(transition_dict)
  
      def _build_transform_pipeline(self):
-@@ -436,7 +440,8 @@
+@@ -436,7 +448,8 @@
          return _take_rows(arr, indices, out=out)
  
      def sample_jax(self, batch_size: int, keys=None, data_sharding=None,
@@ -42,11 +57,13 @@
          n_step = self._replan_steps  # critic reward window: one executed chunk
          assert len(self) >= n_step, "Replay buffer size must be greater than the sample window"
          if not hasattr(self, "rng"):
-@@ -445,34 +450,42 @@
+@@ -445,34 +458,45 @@
          if keys is None:
              skipped = {_critic_key_to_storage(c) for c in ALL_CAMERA_KEYS} - set(self._gather_storage)
              skipped |= {k + "_mask" for k in skipped}
 +            skipped.add("is_expert")  # insert-real-hook: label, not a model input
++            skipped.add("segment_id")
++            skipped.add("control_time")
              keys = [k for k in self.dataset_dict.keys() if k not in skipped]
  
 -        key, rng = jax.random.split(self.rng)
@@ -56,6 +73,7 @@
 -            if len(eligible_indices) == 0:
 -                raise ValueError(
 -                    "No HIL-annotated action chunks available for hil_only sampling."
++        explicit_indices = indices is not None  # insert-real-hook
 +        if indices is None:  # insert-real-hook
 +            key, rng = jax.random.split(self.rng)
 +            max_start = len(self) - n_step
@@ -109,6 +127,40 @@
  
          jax_dataset_dict = {k: self._gather(k, self.dataset_dict[k], indices) for k in keys}
  
+@@ -486,6 +510,22 @@
+         img_keys = [k for st in self._gather_storage for k in (st, st + "_mask")]
+         nxt = {k: self._gather("next_" + k, _dd[k], next_indices) for k in img_keys}
+         next_st = _dd["state"][next_indices]
++        _next_prompt = _dd["tokenized_prompt"][next_indices]
++        _next_prompt_mask = _dd["tokenized_prompt_mask"][next_indices]
++        if explicit_indices:  # insert-real-hook: terminal windows keep a real observation
++            _term = np.asarray(_dd["dones"][(indices + (n_step - 1)) % self._capacity])
++            if np.any(_term):
++                _last = (indices + (n_step - 1)) % self._capacity
++                _last_img = {k: self._gather("term_" + k, _dd[k], _last) for k in img_keys}
++                for k in img_keys:
++                    nxt[k] = np.array(nxt[k], copy=True)
++                    nxt[k][_term] = _last_img[k][_term]
++                next_st = np.array(next_st, copy=True)
++                next_st[_term] = _dd["state"][_last][_term]
++                _next_prompt = np.array(_next_prompt, copy=True)
++                _next_prompt_mask = np.array(_next_prompt_mask, copy=True)
++                _next_prompt[_term] = _dd["tokenized_prompt"][_last][_term]
++                _next_prompt_mask[_term] = _dd["tokenized_prompt_mask"][_last][_term]
+ 
+         if self._delay == 0:
+             # next_delayed_indices == next_indices; reuse the next_* gathers instead of
+@@ -504,8 +544,8 @@
+                 **{f"next_delayed_{k}": v for k, v in nd.items()},
+                 "next_delayed_state": nd_st,
+                 # pi05 tokenizes the state into the prompt: use the next step's prompt for next-action sampling.
+-                "next_tokenized_prompt": _dd["tokenized_prompt"][next_indices],
+-                "next_tokenized_prompt_mask": _dd["tokenized_prompt_mask"][next_indices],
++                "next_tokenized_prompt": _next_prompt,
++                "next_tokenized_prompt_mask": _next_prompt_mask,
+                 "next_delayed_tokenized_prompt": _dd["tokenized_prompt"][next_delayed_indices],
+                 "next_delayed_tokenized_prompt_mask": _dd["tokenized_prompt_mask"][next_delayed_indices],
+                 # H-window starting at t'-delay; its first `delay` slots are the
 --- expo_ft/agents/alg/expo_ft.py.pre_insert	2026-12-07 03:17:18.087776540 +0000
 +++ expo_ft/agents/alg/expo_ft.py	2026-12-07 03:17:18.093397305 +0000
 @@ -870,19 +870,19 @@

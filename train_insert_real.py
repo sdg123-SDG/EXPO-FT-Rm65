@@ -390,8 +390,18 @@ def main(_):
             result = (*result, None)
         return result
 
+    def _drop_prefetched_batch():
+        nonlocal pending_batch
+        if pending_batch is None:
+            return
+        pending_batch.result()
+        pending_batch = None
+
     def run_agent_updates(num_updates: int, metrics: dict):
         nonlocal agent, combine_rng, pending_batch, updates_completed
+        # A batch prefetched after the previous update was sampled before this
+        # episode was inserted. Drop it and draw again.
+        _drop_prefetched_batch()
         sink.flush_transitions()
         if FLAGS.stop_after_one_update:
             num_updates = min(num_updates, 1)
@@ -435,6 +445,9 @@ def main(_):
     # absolute joint targets, so the old LIBERO warmup step is not sent.
     action_plan = deque()
     action_type = "policy"
+    segment_id = 0
+    hold_gap = False
+    last_recorded_state = None
     episodes_since_update = 0
     transitions_since_update = 0
     combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
@@ -554,13 +567,34 @@ def main(_):
         if action_type in {"human", "hold"}:
             action_plan.clear()
             sampler.on_human_takeover()
+        if is_insert and action_type == "hold":
+            hold_gap = True
 
         if action_type in {"policy", "human"} and not done and (is_insert or send_policy or action_type == "human"):
+            state_now = np.asarray(observation["state"], dtype=np.float64).reshape(-1)
+            if (
+                is_insert
+                and hold_gap
+                and last_recorded_state is not None
+                and state_now.shape == last_recorded_state.shape
+                and (
+                    np.max(np.abs(state_now[:6] - last_recorded_state[:6])) > np.deg2rad(1.0)
+                    or abs(float(state_now[6]) - float(last_recorded_state[6])) > 0.5
+                )
+            ):
+                # The arm or gripper changed during an unrecorded hold.
+                # Split the segment. Do not mark the task as done.
+                segment_id += 1
+            hold_gap = False
+            if is_insert:
+                last_recorded_state = state_now.copy()
             transition = dict(
                 observations=observation,
                 actions=real_action,
                 is_hil=(action_type == "human"),
                 is_expert=False,
+                segment_id=int(segment_id),
+                control_time=time.time(),
             )
             # Queued only; the buffer insert happens before the next update or at episode end.
             sink.record_transition(i, transition)
@@ -621,6 +655,9 @@ def main(_):
             done = False
             action_type = "policy"
             action_plan.clear()
+            segment_id = 0
+            hold_gap = False
+            last_recorded_state = None
 
         timer.tock("post_step")
         timer.tock("loop_time")

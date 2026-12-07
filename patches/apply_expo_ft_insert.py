@@ -66,15 +66,18 @@ def patch_replay(path: Path) -> None:
         "                       indices=None):  # insert-real-hook\n",
         "replay sample_jax signature",
     )
-    _replace(
-        path,
-        '            skipped |= {k + "_mask" for k in skipped}\n'
-        '            keys = [k for k in self.dataset_dict.keys() if k not in skipped]\n',
-        '            skipped |= {k + "_mask" for k in skipped}\n'
-        '            skipped.add("is_expert")  # insert-real-hook: label, not a model input\n'
-        '            keys = [k for k in self.dataset_dict.keys() if k not in skipped]\n',
-        "replay hide is_expert from the model batch",
-    )
+    if 'skipped.add("is_expert")' in path.read_text(encoding="utf-8"):
+        print("[patch] replay hide is_expert from the model batch already applied")
+    else:
+        _replace(
+            path,
+            '            skipped |= {k + "_mask" for k in skipped}\n'
+            '            keys = [k for k in self.dataset_dict.keys() if k not in skipped]\n',
+            '            skipped |= {k + "_mask" for k in skipped}\n'
+            '            skipped.add("is_expert")  # insert-real-hook: label, not a model input\n'
+            '            keys = [k for k in self.dataset_dict.keys() if k not in skipped]\n',
+            "replay hide is_expert from the model batch",
+        )
     text = path.read_text(encoding="utf-8")
     if "if indices is None:  # insert-real-hook" in text:
         print("[patch] replay sample_jax indices branch already applied")
@@ -224,6 +227,88 @@ def patch_env(path: Path) -> None:
     )
 
 
+def patch_segment_and_terminal(path: Path) -> None:
+    _replace(
+        path,
+        "            is_expert=np.zeros((capacity,), dtype=bool),  # insert-real-hook\n",
+        "            is_expert=np.zeros((capacity,), dtype=bool),  # insert-real-hook\n"
+        "            segment_id=np.zeros((capacity,), dtype=np.int32),  # insert-real-hook\n"
+        "            control_time=np.zeros((capacity,), dtype=np.float64),  # insert-real-hook\n",
+        "replay segment storage",
+    )
+    _replace(
+        path,
+        '        result["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)\n',
+        '        result["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)\n'
+        '        result["segment_id"] = np.asarray(data_dict.get("segment_id", 0), dtype=np.int32)\n'
+        '        result["control_time"] = np.asarray(data_dict.get("control_time", 0.0), dtype=np.float64)\n',
+        "replay segment preprocess",
+    )
+    _replace(
+        path,
+        '        obs_data_dict["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)  # insert-real-hook\n',
+        '        obs_data_dict["is_expert"] = np.asarray(data_dict.get("is_expert", False), dtype=bool)  # insert-real-hook\n'
+        '        obs_data_dict["segment_id"] = np.asarray(data_dict.get("segment_id", 0), dtype=np.int32)\n'
+        '        obs_data_dict["control_time"] = np.asarray(data_dict.get("control_time", 0.0), dtype=np.float64)\n',
+        "replay segment insert",
+    )
+    _replace(
+        path,
+        "            if self.dataset_dict[\"dones\"][prev_idx]:\n"
+        "                break\n",
+        "            if self.dataset_dict[\"dones\"][prev_idx]:\n"
+        "                break\n"
+        "            if int(self.dataset_dict[\"segment_id\"][prev_idx]) != int(obs_data_dict[\"segment_id\"]):  # insert-real-hook\n"
+        "                break\n",
+        "replay segment backfill",
+    )
+    _replace(
+        path,
+        '            skipped.add("is_expert")  # insert-real-hook: label, not a model input\n',
+        '            skipped.add("is_expert")  # insert-real-hook: label, not a model input\n'
+        '            skipped.add("segment_id")\n'
+        '            skipped.add("control_time")\n',
+        "replay hide segment from the model batch",
+    )
+    _replace(
+        path,
+        "        if indices is None:  # insert-real-hook\n",
+        "        explicit_indices = indices is not None  # insert-real-hook\n"
+        "        if indices is None:  # insert-real-hook\n",
+        "replay explicit index flag",
+    )
+    _replace(
+        path,
+        '        next_st = _dd["state"][next_indices]\n',
+        '        next_st = _dd["state"][next_indices]\n'
+        '        _next_prompt = _dd["tokenized_prompt"][next_indices]\n'
+        '        _next_prompt_mask = _dd["tokenized_prompt_mask"][next_indices]\n'
+        '        if explicit_indices:  # insert-real-hook: terminal windows keep a real observation\n'
+        '            _term = np.asarray(_dd["dones"][(indices + (n_step - 1)) % self._capacity])\n'
+        '            if np.any(_term):\n'
+        '                _last = (indices + (n_step - 1)) % self._capacity\n'
+        '                _last_img = {k: self._gather("term_" + k, _dd[k], _last) for k in img_keys}\n'
+        '                for k in img_keys:\n'
+        '                    nxt[k] = np.array(nxt[k], copy=True)\n'
+        '                    nxt[k][_term] = _last_img[k][_term]\n'
+        '                next_st = np.array(next_st, copy=True)\n'
+        '                next_st[_term] = _dd["state"][_last][_term]\n'
+        '                _next_prompt = np.array(_next_prompt, copy=True)\n'
+        '                _next_prompt_mask = np.array(_next_prompt_mask, copy=True)\n'
+        '                _next_prompt[_term] = _dd["tokenized_prompt"][_last][_term]\n'
+        '                _next_prompt_mask[_term] = _dd["tokenized_prompt_mask"][_last][_term]\n',
+        "replay terminal next observation",
+    )
+    _replace(
+        path,
+        '                "next_tokenized_prompt": _dd["tokenized_prompt"][next_indices],\n'
+        '                "next_tokenized_prompt_mask": _dd["tokenized_prompt_mask"][next_indices],\n',
+        '                "next_tokenized_prompt": _next_prompt,\n'
+        '                "next_tokenized_prompt_mask": _next_prompt_mask,\n',
+        "replay terminal next prompt",
+    )
+
+
 def main() -> None:
     replay = ROOT / "expo_ft" / "data" / "replay_buffer.py"
     learner = ROOT / "expo_ft" / "agents" / "alg" / "expo_ft.py"
@@ -236,6 +321,7 @@ def main() -> None:
             backup.write_bytes(path.read_bytes())
             print(f"[patch] backed up {backup.name}")
     patch_replay(replay)
+    patch_segment_and_terminal(replay)
     patch_learner(learner)
     patch_env(env)
     print("[patch] insert hooks ready")

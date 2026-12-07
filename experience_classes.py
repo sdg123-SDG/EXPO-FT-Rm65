@@ -27,7 +27,9 @@ def chronological_indices(size, capacity, insert_index):
     ))
 
 
-def valid_window_starts(dones, is_expert, is_hil, is_success, size, capacity, insert_index, n_step):
+def valid_window_starts(
+    dones, is_expert, is_hil, is_success, size, capacity, insert_index, n_step, segment_id=None,
+):
     dones = np.asarray(dones, dtype=bool)
     is_expert = np.asarray(is_expert, dtype=bool)
     is_hil = np.asarray(is_hil, dtype=bool)
@@ -35,16 +37,27 @@ def valid_window_starts(dones, is_expert, is_hil, is_success, size, capacity, in
     n_step = int(n_step)
     chrono = chronological_indices(size, capacity, insert_index)
     pools = {name: [] for name in CLASS_ORDER}
-    if n_step < 2 or len(chrono) < n_step:
+    # The TD target reads s_{t+n_step}, one row after the action window.
+    if n_step < 2 or len(chrono) < n_step + 1:
         return pools
     capacity = int(capacity)
-    for offset in range(len(chrono) - n_step + 1):
+    segments = None if segment_id is None else np.asarray(segment_id)
+    for offset in range(len(chrono) - n_step):
         window = chrono[offset:offset + n_step]
+        nxt = int(chrono[offset + n_step])
         start = int(window[0])
         if any(int((start + step) % capacity) != int(window[step]) for step in range(n_step)):
             continue
+        if int((start + n_step) % capacity) != nxt:
+            continue
         if np.any(dones[window[:-1]]):
             continue
+        if segments is not None:
+            if np.any(segments[window] != segments[start]):
+                continue
+            # A non-terminal window cannot bootstrap from another segment.
+            if segments[nxt] != segments[start] and not bool(dones[window[-1]]):
+                continue
         if np.all(is_expert[window]):
             pools["expert"].append(start)
         elif np.any(is_hil[window] & ~is_expert[window]):

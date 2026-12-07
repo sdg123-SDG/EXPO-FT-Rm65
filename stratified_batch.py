@@ -26,9 +26,9 @@ class StratifiedBatchProcessor(BatchProcessor):
                 "PiReplayBuffer.sample_jax has no indices argument. "
                 "Run patches/apply_expo_ft_insert.py before training."
             )
-        if "is_expert" not in self.replay_buffer.dataset_dict:
+        if "is_expert" not in self.replay_buffer.dataset_dict or "segment_id" not in self.replay_buffer.dataset_dict:
             raise RuntimeError(
-                "Replay buffer has no is_expert field. "
+                "Replay buffer is missing is_expert or segment_id. "
                 "Run patches/apply_expo_ft_insert.py before training."
             )
 
@@ -77,4 +77,5 @@ class StratifiedBatchProcessor(BatchProcessor):
             buffer._capacity,
             buffer._insert_index,
             buffer._replan_steps,
+            segment_id=buffer.dataset_dict["segment_id"],
         )

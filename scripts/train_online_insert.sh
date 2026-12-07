@@ -34,6 +34,7 @@ exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --batch_size=64 \
   --utd_ratio=20 \
   --critic_sampling=stratified \
+  --noprefetch_update_batches \
   --checkpoint_model \
   --checkpoint_buffer \
   --checkpoint_interval=2000 \
