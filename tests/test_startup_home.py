@@ -1,0 +1,109 @@
+"""Offline startup and reconnect regression, including the AGX field bridge."""
+import json
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from agx_robot import RobotCore
+from scripts import insert_startup_home as home
+from scripts import start_insert as launcher
+
+
+class StartupRouting(unittest.TestCase):
+    def start(self, dry=False, reattach=False, exit_code=0):
+        with patch("agx_robot._Camera"), patch.dict(sys.modules, {"real.json_link": Mock()}), \
+                patch("agx_robot.subprocess.Popen") as popen:
+            popen.return_value.wait.return_value = exit_code
+            robot = RobotCore(dry=dry)
+            robot.start("192.0.2.1:8080", reattach=reattach)
+            return robot, popen
+
+    def test_new_launch_waits_for_home_before_operator(self):
+        robot, popen = self.start()
+        popen.assert_called_once()
+        popen.return_value.wait.assert_called_once()
+        self.assertFalse(robot.clutch or robot.ready)
+
+    def test_reconnect_and_simulated_launch_skip_home(self):
+        for dry, reattach in [(False, True), (True, False), (True, True)]:
+            with self.subTest(dry=dry, reattach=reattach):
+                _, popen = self.start(dry=dry, reattach=reattach)
+                popen.assert_not_called()
+
+    def test_failed_worker_blocks_rollout(self):
+        with self.assertRaisesRegex(RuntimeError, "rollout disabled"):
+            self.start(exit_code=1)
+
+    def test_launcher_only_marks_automatic_reconnect(self):
+        for resume in (None, "saved_run"):
+            with self.subTest(resume=resume), patch.object(launcher.os, "name", "nt"), \
+                    patch.object(launcher.sys.stdin, "isatty", return_value=True), \
+                    patch.object(launcher, "read_key", return_value=None), \
+                    patch.object(launcher.queue, "Queue") as queue, \
+                    patch.object(launcher.time, "monotonic", side_effect=range(0, 100, 10)), \
+                    patch.object(launcher, "ssh_session") as ssh:
+                queue.return_value.get.side_effect = [
+                    ("learner", "EnvClient listening for rollout client on 127.0.0.1:18120"),
+                    ("agx", "[agx] listening on 127.0.0.1:18112"), ("agx", None), ("learner", None),
+                ]
+                ssh.return_value.wait.return_value = 0
+                launcher.launch(False, resume)
+                commands = [call.args[3] for call in ssh.call_args_list if call.args[0] == "agx"]
+                self.assertEqual(len(commands), 2)
+                self.assertNotIn("--reattach", commands[0])
+                self.assertEqual(commands[1], commands[0] + " --reattach")
+
+
+@unittest.skipUnless(home.TRIAL.is_dir(), "requires installed AGX bridge and simulation model")
+class InsertBridgeTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge_class, self.model = home.load_bridge()
+
+    def test_already_home_skips_move(self):
+        bridge = self.bridge_class.__new__(self.bridge_class)
+        bridge.link = Mock()
+        target = np.array(home.TARGET_CONTROLLER_DEG)
+        profile = dict(joint_min_deg=[-180] * 6, joint_max_deg=[180] * 6)
+        actual = bridge._move_to_taught_pose(target.copy(), self.model, profile)
+        np.testing.assert_array_equal(actual, target)
+        bridge.link.rpc.assert_not_called()
+
+    def test_guarded_return_on_loopback(self):
+        from real.json_link import JsonArmLink
+        from test_real_bridge import FakeGuard, LocalController
+        import real_bridge
+
+        controller = LocalController()
+        self.addCleanup(controller.close)
+        port = int(controller.address.split(":")[1])
+        connect = JsonArmLink.connect
+        real_connect = socket.socket.connect
+
+        def loopback_only(sock, dest):
+            self.assertEqual(dest, ("127.0.0.1", port))
+            return real_connect(sock, dest)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(home, "PICO", Path(tmp)), patch.object(home, "check_controller_available"), \
+                patch.object(socket.socket, "connect", loopback_only), \
+                patch.object(JsonArmLink, "connect", lambda host, p: connect("127.0.0.1", port)), \
+                patch.object(real_bridge, "_default_guard_factory", FakeGuard), \
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
+            home.return_to_insert("192.0.2.1:8080")
+            trace, = Path(tmp).rglob("bridge.jsonl")
+            events = [json.loads(line) for line in trace.read_text().splitlines()]
+        motion = [c for c in controller.calls if c["command"].startswith(("move", "set_gripper"))]
+        self.assertEqual(motion, [dict(command="movej", joint=[-6424, -29915, -31696, 828, -96681, -4909],
+                                       v=10, r=0, trajectory_connect=0)])
+        self.assertTrue(any(e["event"] == "startup_pose_reached" and e["max_error_deg"] <= .3 for e in events))
+        self.assertTrue(events[-1]["hold_confirmed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

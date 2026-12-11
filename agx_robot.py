@@ -11,6 +11,7 @@ import os
 import select
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -161,7 +162,7 @@ class RobotCore:
         self.outcome_marker = None
         self._q_deg = np.array([-6.41, -29.90, -31.74, 0.83, -96.71, -4.74], dtype=np.float64)
 
-    def start(self, addr):
+    def start(self, addr, *, reattach=False):
         session_id = os.environ.get("INSERT_SESSION_ID")
         if session_id:
             self.restore_outcome(Path("/dev/shm") / ("insert-outcome-" + uuid.UUID(session_id).hex))
@@ -175,6 +176,22 @@ class RobotCore:
         from real.json_link import parse_real_addr
         self.controller_addr = parse_real_addr(addr)
         self.cameras = {"image": _Camera("D435I"), "wrist": _Camera("D405")}
+        if reattach:
+            print("[agx] reconnected | 等待现场确认。", flush=True)
+            return
+        # Isolate the PICO SDK, signal handlers and independent guard from
+        # the rollout process. Its listening banner comes after confirmed hold.
+        worker = Path(__file__).resolve().parent / "scripts/insert_startup_home.py"
+        child = subprocess.Popen([sys.executable, "-u", str(worker), addr])
+        try:
+            status = child.wait()
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+                child.wait()
+            raise
+        if status:
+            raise RuntimeError(f"Insert startup return failed (exit {status}); rollout disabled")
 
     def restore_outcome(self, marker):
         self.outcome_marker = marker
@@ -1032,6 +1049,7 @@ def main():
     parser.add_argument("--port", type=int, default=AGX_PORT)
     parser.add_argument("--addr", default=DEFAULT_ADDR)
     parser.add_argument("--dry-robot", action="store_true")
+    parser.add_argument("--reattach", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     def hangup(signum, frame):
         raise SystemExit(128 + signum)
@@ -1044,7 +1062,7 @@ def main():
         server.listen(1)
         robot = RobotCore(dry=args.dry_robot)
         try:
-            robot.start(args.addr)
+            robot.start(args.addr, reattach=args.reattach)
             threading.Thread(target=_keyboard, args=(robot,), daemon=True).start()
             serve(robot, server)
         finally:

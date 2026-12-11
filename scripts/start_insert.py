@@ -80,20 +80,23 @@ def launch(check, resume):
     operator_ready = False
     reconnect_at = None
 
-    def start_agx():
+    def start_agx(*, reattach=False):
+        command = agx_cmd + (" --reattach" if reattach else "")
         return ssh_session("agx", ["-o", "HostKeyAlias=192.168.123.171",
                                    "-L", f"127.0.0.1:{pc_port}:127.0.0.1:{arm_port}"],
-                           AGX, with_token(agx_cmd), events)
+                           AGX, with_token(command), events)
 
     try:
         print("Starting learner on sdg..." if not check else "Checking SSH and rollout with a simulated arm and learner...")
+        if not check:
+            print("Learner 就绪后机械臂会自动低速回到 Insert 示教初始姿态。请保持回位路径清空。", flush=True)
         preflight = (f"if [ -n \"$(ss -Hltn 'sport = :{learner_port}')\" ]; then "
                      f"echo 'Learner port {learner_port} already in use'; exit 1; fi")
         sessions["learner"] = ssh_session("learner", ["-R", f"127.0.0.1:{arm_port}:127.0.0.1:{pc_port}"],
                                           SERVER, f"{preflight}; cd {ROOT} && {learner_cmd}", events)
         while True:
             if reconnect_at is not None and time.monotonic() >= reconnect_at:
-                sessions["agx"] = start_agx()
+                sessions["agx"] = start_agx(reattach=True)
                 reconnect_at = None
             key = None if check else read_key()
             if key == "q":
@@ -129,7 +132,7 @@ def launch(check, resume):
                 prompted.add(role)
                 continue
             print(f"[{role}] {line}", flush=True)
-            if role == "learner" and "agx" not in sessions and (
+            if role == "learner" and "agx" not in sessions and "rollout" not in sessions and (
                 f"EnvClient listening for rollout client on 127.0.0.1:{learner_port}" in line
             ):
                 sessions["agx"] = start_agx()
