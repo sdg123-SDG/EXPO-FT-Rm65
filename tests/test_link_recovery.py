@@ -43,7 +43,11 @@ class MemoryArm(RobotCore):
             if msg["command"] == "movej":
                 self.writes.append("movej")
                 return {"command": "movej", "receive_state": True}
-            return {"arm_stop": True, "command": msg["command"], "drag_teach": True}
+            if msg["command"] == "set_arm_slow_stop":
+                return {"arm_slow_stop": True, "command": msg["command"]}
+            if msg["command"] in {"start_drag_teach", "stop_drag_teach"}:
+                return {"drag_teach": True, "command": msg["command"]}
+            raise AssertionError(f"unexpected controller command {msg!r}")
         link.rpc = rpc
         link.send_only.side_effect = lambda msg: self.writes.append(msg["command"])
         return link

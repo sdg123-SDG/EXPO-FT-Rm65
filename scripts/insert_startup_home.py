@@ -54,13 +54,16 @@ def check_controller_available(address):
 
 def return_to_insert(address):
     bridge_class, model = load_bridge()
+    # load_bridge resolves the installed controller SDK in this worker.
+    sys.path.insert(0, str(REPO))
+    from insert_controller_link import InsertControllerLink
     log_root = PICO / "logs/real"
     log_root.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("insert_start_%Y%m%d_%H%M%S_"),
                                    dir=log_root)) / "bridge.jsonl"
     check_controller_available(address)
     print(f"[agx] startup home | Insert, v=10%, trace {output}", flush=True)
-    bridge = bridge_class(model, address, output, "grip")
+    bridge = bridge_class(model, address, output, "grip", link_factory=InsertControllerLink.connect)
     try:
         # Independent cross-check in the controller frame from the verified
         # Insert return trace, including the three sign-flipped joints.

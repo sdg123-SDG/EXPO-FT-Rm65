@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agx_robot import RobotCore
+from agx_robot import RobotCore, RolloutDisconnected, _send_gripper_command
 
 
 class MeasuredHold(unittest.TestCase):
@@ -82,6 +82,67 @@ class MeasuredHold(unittest.TestCase):
         self.assertFalse(self.arm.clutch or self.arm.stop_confirmed)
         self.assertIsNone(self.arm.link)
         link.rpc.assert_not_called()
+
+    def test_quit_after_teaching_holds_the_new_pose(self):
+        def reply(payload, **kwargs):
+            command = payload["command"]
+            if command in ("start_drag_teach", "stop_drag_teach"):
+                return {"command": command, "drag_teach": True}
+            self.assertEqual(command, "movej")
+            return {"command": command, "movej": True}
+
+        link = self.arm.link
+        link.rpc.side_effect = reply
+        self.arm.on_key("g")
+        self.arm.on_key("t")
+        self.joints[0] += 7.
+        self.arm.close()
+        with self.assertRaises(RolloutDisconnected):
+            self.arm.reset()
+        self.arm.revoke("late socket close")
+        self.arm.close()
+        packets = [call.args[0] for call in link.rpc.call_args_list]
+        self.assertEqual([p["command"] for p in packets],
+                         ["movej", "start_drag_teach", "stop_drag_teach", "movej"])
+        self.assertEqual(packets[-1]["joint"][0], 20000)
+        self.assertFalse(self.arm.clutch or self.arm.drag)
+        self.assertTrue(self.arm.stop_confirmed)
+
+    def test_fault_slow_stop_requires_matching_ack_and_settled_feedback(self):
+        ack = {"command": "set_arm_slow_stop", "arm_slow_stop": True}
+        self.arm.link.rpc.return_value = {"command": "set_gripper", "state": True}
+        self.arm.link.recv_json.return_value = ack
+        self.arm.revoke("rollout disconnected")
+        self.assertTrue(self.arm.stop_confirmed)
+        self.assertFalse(self.arm.clutch)
+        self.assertEqual(self.commands(), [{"command": "set_arm_slow_stop"}])
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 3)
+        for reply in (dict(ack, arm_slow_stop=False), dict(ack, arm_err=1),
+                      {"command": "set_arm_slow_stop"}, {"arm_stop": True}):
+            with self.subTest(reply=reply):
+                self.arm.link.rpc.return_value = reply
+                self.arm.link.recv_json.side_effect = TimeoutError("no matching ACK")
+                self.assertFalse(self.arm._confirm_slow_stop_unlocked())
+                self.assertFalse(self.arm.stop_confirmed)
+        self.arm.link.rpc.return_value = ack
+        self.arm._measured_deg_unlocked.side_effect = ConnectionError("no joint feedback")
+        self.assertFalse(self.arm._confirm_slow_stop_unlocked())
+        self.assertFalse(self.arm.stop_confirmed)
+        self.assertFalse(self.arm._motion_enabled_unlocked())
+
+    def test_fast_stop_cannot_reach_the_sdk_socket(self):
+        try:
+            from insert_controller_link import InsertControllerLink
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"real", "real.json_link"}:
+                raise
+            self.skipTest("AGX controller SDK is not installed")
+        wire = Mock()
+        link = InsertControllerLink(wire)
+        for send in (link.rpc, link.send_stream, lambda p: _send_gripper_command(link, p)):
+            with self.assertRaises(ValueError):
+                send({"command": "set_arm_stop"})
+        wire.sendall.assert_not_called()
 
     def test_agx_sdk_wire_roundtrip(self):
         try:

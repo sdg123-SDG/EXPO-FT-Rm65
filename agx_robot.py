@@ -68,24 +68,6 @@ def _at_or_before(history, anchor_ns, source):
     raise ObservationUnavailable(f"{source}: no sample at or before D435i image_ns={anchor_ns}")
 
 
-def _stop_reply_accepted(reply):
-    """The live controller success bit is ``arm_stop``.
-
-    ``set_arm_stop: true`` is also accepted. A reply that only echoes
-    ``command`` is not a confirmation.
-    """
-    if not isinstance(reply, dict):
-        return False
-    if reply.get("status") in {"false", False, "error"}:
-        return False
-    for name in ("arm_err", "sys_err"):
-        if name in reply and int(reply[name] or 0) != 0:
-            return False
-    if reply.get("arm_stop") is False or reply.get("set_arm_stop") is False:
-        return False
-    return reply.get("arm_stop") is True or reply.get("set_arm_stop") is True
-
-
 def _hold_acknowledged(link, reply, deadline):
     # The controller may interleave CANFD feedback or an untagged receive
     # indication before the identifiable movej / trajectory reply.
@@ -107,6 +89,8 @@ def _hold_acknowledged(link, reply, deadline):
 
 def _send_gripper_command(link, payload):
     """Write one target. A successful socket write gives no position feedback."""
+    if payload.get("command") != "set_gripper_position":
+        raise ValueError("expected a gripper position command")
     send_only = getattr(link, "send_only", None)
     if send_only is not None:
         send_only(payload)
@@ -146,6 +130,7 @@ class RobotCore:
         self.latch = None
         self.labeled_episode_reset = threading.Event()
         self.quitting_after_label = False
+        self.closing = False
         self.episode_closed = False
         self.fault = None
         self.gripper = -1.0
@@ -170,6 +155,7 @@ class RobotCore:
 
     def start(self, addr, *, reattach=False):
         self.episode_closed = True
+        self.stop_confirmed = self.dry
         session_id = os.environ.get("INSERT_SESSION_ID")
         if session_id:
             self.restore_outcome(Path("/dev/shm") / ("insert-outcome-" + uuid.UUID(session_id).hex))
@@ -224,6 +210,8 @@ class RobotCore:
             self.link = None
 
     def _prepare_controller_unlocked(self):
+        if self.closing:
+            raise RolloutDisconnected("robot endpoint is closing")
         if not self.dry and self.link is None:
             self.link = self._connect_controller()
         if self.held_degrees is not None and self.stop_confirmed and not self.drag:
@@ -231,14 +219,20 @@ class RobotCore:
             # never issue another stop or drive back to an old target.
             self._verify_hold_unlocked(self.held_degrees)
             return
-        if not self._request_controller_stop_unlocked():
+        if not self._confirm_slow_stop_unlocked():
             raise RuntimeError("controller stop unconfirmed")
         self._stop_drag_unlocked(required=self.drag)
         self.drag = False
         self._measured_deg_unlocked()
 
     def close(self):
-        self.revoke("robot closed")
+        with self.command_lock:
+            if self.closing:
+                return
+            self.closing = True
+            self.waiting_reset = False
+            if not (self.episode_closed and self.stop_confirmed and not self.drag):
+                self._fault_unlocked("robot closed", hold_position=self.fault is None)
         if self.cameras:
             for camera in self.cameras.values():
                 camera.close()
@@ -316,7 +310,7 @@ class RobotCore:
                 self._stop_drag_unlocked(required=True)
             except (OSError, ValueError, RuntimeError) as exc:
                 print(f"[agx] paused; drag exit needs controller confirmation: {exc}", flush=True)
-                self._request_controller_stop_unlocked()
+                self._confirm_slow_stop_unlocked()
                 self._disconnect_unlocked()
                 return
             self.drag = False
@@ -338,6 +332,8 @@ class RobotCore:
 
     def reset(self, check_peer=lambda: None):
         with self.command_lock:
+            if self.closing:
+                raise RolloutDisconnected("robot endpoint is closing")
             self.recorded_steps = 0
             self.motion_epoch += 1
             self.paused = False
@@ -370,6 +366,8 @@ class RobotCore:
                     print("[agx] waiting for r | 控制器已确认停止。摆好后按 r，夹爪将张开，策略等学习者放行。", flush=True)
                 while not self.ready:
                     check_peer()
+                    if self.closing:
+                        raise RolloutDisconnected("robot endpoint is closing")
                     if not self.stop_confirmed:
                         raise RuntimeError("controller stop must be confirmed again")
                     time.sleep(0.05)
@@ -543,10 +541,9 @@ class RobotCore:
 
     def revoke(self, reason):
         with self.command_lock:
-            if self.episode_closed and self.stop_confirmed and not self.drag:
+            if self.closing or (self.episode_closed and self.stop_confirmed and not self.drag):
                 return
-        print(f"[agx] motion revoked: {reason}", flush=True)
-        with self.command_lock:
+            print(f"[agx] motion revoked: {reason}", flush=True)
             self._fault_unlocked(reason)
 
     def _human_action(self, epoch):
@@ -630,7 +627,7 @@ class RobotCore:
             self.fault = self.fault or "episode hold was not confirmed"
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
-    def _fault_unlocked(self, reason):
+    def _fault_unlocked(self, reason, *, hold_position=False):
         print(f"[agx] motion disabled: {reason}", flush=True)
         self.motion_epoch += 1
         self.paused = False
@@ -641,7 +638,9 @@ class RobotCore:
         # A device or link fault is not a task failure. Leave latch unset.
         if self.drag:
             self._leave_drag_unlocked()
-        self._request_controller_stop_unlocked()
+        if hold_position and self._hold_current_pose_unlocked():
+            return
+        self._confirm_slow_stop_unlocked()
 
     def _leave_drag_unlocked(self):
         if not self.drag and (self.dry or self.link is None):
@@ -661,7 +660,7 @@ class RobotCore:
             raise RuntimeError("hold feedback was stale")
         return degrees
 
-    def _verify_hold_unlocked(self, target):
+    def _verify_hold_unlocked(self, target=None):
         # Same settling window as RM65_PICO_Linux/scripts/latest_bridge.py.
         samples = deque(maxlen=4)
         deadline = time.monotonic() + 3.0
@@ -670,7 +669,7 @@ class RobotCore:
             now = time.monotonic()
             if now >= deadline:
                 break
-            if np.max(np.abs(measured - target)) <= 0.05:
+            if target is None or np.max(np.abs(measured - target)) <= 0.05:
                 samples.append((now, measured.copy()))
                 if len(samples) >= 3 and now - samples[0][0] >= 0.09:
                     if np.max(np.ptp([q for _, q in samples], axis=0)) <= 0.01:
@@ -678,7 +677,7 @@ class RobotCore:
             else:
                 samples.clear()
             time.sleep(0.05)
-        raise TimeoutError("joint feedback did not settle at the measured hold target")
+        raise TimeoutError("joint feedback did not settle")
 
     def _hold_current_pose_unlocked(self):
         """Normal operator hold. Never resend an ambiguous movej."""
@@ -712,8 +711,8 @@ class RobotCore:
         print("[agx] measured-pose hold confirmed by joint feedback", flush=True)
         return True
 
-    def _request_controller_stop_unlocked(self):
-        """Ask the controller to stop. A reply is not a field-verified physical stop."""
+    def _confirm_slow_stop_unlocked(self):
+        """Cancel the running trajectory without sending a new joint target."""
         self.stop_requested = True
         self.stop_confirmed = False
         self.held_degrees = None
@@ -723,12 +722,21 @@ class RobotCore:
         if self.link is None:
             return False
         try:
-            reply = self.link.rpc({"command": "set_arm_stop"}, timeout_s=1.0)
+            command = "set_arm_slow_stop"
+            deadline = time.monotonic() + 1.0
+            reply = self.link.rpc({"command": command}, timeout_s=1.0)
+            while isinstance(reply, dict) and reply.get("command") != command:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("missing slow-stop acknowledgement")
+                reply = self.link.recv_json(timeout_s=remaining)
+            if (not isinstance(reply, dict) or reply.get("arm_slow_stop") is not True
+                    or reply.get("status") in (False, "false", "error")
+                    or reply.get("arm_err") or reply.get("sys_err")):
+                raise RuntimeError(f"controller rejected slow stop: {reply}")
+            self._verify_hold_unlocked()
         except Exception as exc:
-            print(f"[agx] set_arm_stop was not confirmed: {exc}", flush=True)
-            return False
-        if not _stop_reply_accepted(reply):
-            print(f"[agx] set_arm_stop was not confirmed: {reply}", flush=True)
+            print(f"[agx] slow stop unconfirmed; policy disabled: {exc}", flush=True)
             return False
         self.stop_confirmed = True
         return True
@@ -872,15 +880,18 @@ class RobotCore:
                 return
             if not self.drag:
                 self.motion_epoch += 1
-                if not self._request_controller_stop_unlocked():
-                    self._fault_unlocked("stop before drag-teach was not confirmed")
+                self.clutch = False
+                if not self._hold_current_pose_unlocked():
+                    self._fault_unlocked("hold before drag-teach was not confirmed")
                     print(f"[agx] {self.fault}", flush=True)
                     return
+                # The operator can now move the joints. A lost start ACK must
+                # also take the drag-exit path before any later policy motion.
+                self.held_degrees = None
+                self.drag = True
                 self._start_drag_unlocked()
                 self.teach_next_grip = 1.0
                 self.paused = False  # Policy stays off; the learner records hand-guided actions.
-                self.drag = True
-                self.clutch = False
                 self.replan_hold = False
                 print("[agx] drag teach ON: move the arm by hand", flush=True)
                 return

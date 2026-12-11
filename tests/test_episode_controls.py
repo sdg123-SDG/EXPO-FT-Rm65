@@ -20,7 +20,6 @@ class EpisodeControls(unittest.TestCase):
         arm = RobotCore(dry=False)
         arm.link = Mock()
         arm.link.rpc.side_effect = [
-            {"arm_stop": True},
             {"command": "start_drag_teach", "drag_teach": True},
             {"command": "stop_drag_teach", "drag_teach": True},
         ]
@@ -28,7 +27,8 @@ class EpisodeControls(unittest.TestCase):
         arm.gripper_confirmed = True
         arm.on_key("O")
         arm.link.send_only.assert_not_called()
-        arm.on_key("t")
+        with patch.object(arm, "_hold_current_pose_unlocked", return_value=True):
+            arm.on_key("t")
         self.assertTrue(arm.drag)
         arm.link.send_only.assert_not_called()
         with patch.object(arm, "_measured_deg_unlocked", return_value=arm._q_deg):

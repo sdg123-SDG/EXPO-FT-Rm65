@@ -340,7 +340,7 @@ def test_stop_and_gripper_must_be_accepted():
             self.gripper_payloads = []
 
         def rpc(self, payload, timeout_s=1.0):
-            if payload["command"] == "set_arm_stop":
+            if payload["command"] == "set_arm_slow_stop":
                 if isinstance(self.stop_reply, Exception):
                     raise self.stop_reply
                 return self.stop_reply
@@ -355,12 +355,10 @@ def test_stop_and_gripper_must_be_accepted():
             self.sent.append(payload)
 
     refused = RobotCore(dry=False)
-    refused.link = Link({"command": "set_arm_stop", "set_arm_stop": False}, {})
-    try:
-        refused.reset()
-        raise AssertionError("reset continued after a refused stop")
-    except RuntimeError:
-        pass
+    refused.link = Link({"command": "set_arm_slow_stop", "arm_slow_stop": False}, {})
+    refused.learner_released = False
+    with np.testing.assert_raises_regex(RuntimeError, "controller stop unconfirmed"):
+        refused._prepare_controller_unlocked()
     assert refused.stop_confirmed is False and refused.learner_released is False
     try:
         refused.release_learner()
@@ -369,7 +367,7 @@ def test_stop_and_gripper_must_be_accepted():
         pass
 
     gripper = RobotCore(dry=False)
-    gripper.link = Link({"command": "set_arm_stop", "set_arm_stop": True}, None)
+    gripper.link = Link(None, None)
     assert gripper._set_gripper_unlocked(1.0) is True
     assert gripper.gripper == 1.0 and gripper.gripper_confirmed is True
     assert gripper.link.gripper_payloads[-1] == {
@@ -389,13 +387,7 @@ def test_stop_and_gripper_must_be_accepted():
 
 
 def test_faults_are_not_task_failures_and_keys_survive():
-    from agx_robot import RobotCore, _handle_operator_key, _stop_reply_accepted
-
-    assert _stop_reply_accepted({"command": "set_arm_stop"}) is False
-    assert _stop_reply_accepted({"command": "set_arm_stop", "set_arm_stop": True}) is True
-    assert _stop_reply_accepted({"command": "set_arm_stop", "arm_stop": True}) is True
-    assert _stop_reply_accepted({"set_arm_stop": True, "arm_err": 1}) is False
-    assert _stop_reply_accepted({"arm_stop": True, "arm_err": 1}) is False
+    from agx_robot import RobotCore, _handle_operator_key
     sink, processor, stats = Mock(), Mock(), Mock()
     sink._transitions = [object()]
     metrics = {}
@@ -428,13 +420,14 @@ def test_faults_are_not_task_failures_and_keys_survive():
             self.stops = 0
 
         def rpc(self, payload, timeout_s=1.0):
-            if payload["command"] == "set_arm_stop":
+            if payload["command"] == "set_arm_slow_stop":
                 self.stops += 1
-                return {"command": "set_arm_stop", "set_arm_stop": True}
+                return {"command": "set_arm_slow_stop", "arm_slow_stop": True}
             return {"command": payload["command"]}
 
     arm = RobotCore(dry=False)
     arm.link = Link()
+    arm._measured_deg_unlocked = lambda: arm._q_deg.copy()
     arm.episode_closed = True
     arm.stop_requested = True
     arm.stop_confirmed = False

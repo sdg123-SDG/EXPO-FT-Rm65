@@ -85,14 +85,14 @@ class InsertBridgeTest(unittest.TestCase):
         bridge.link.rpc.assert_not_called()
 
     def test_guarded_return_on_loopback(self):
-        from real.json_link import JsonArmLink
+        from insert_controller_link import InsertControllerLink
         from test_real_bridge import FakeGuard, LocalController
         import real_bridge
 
         controller = LocalController()
         self.addCleanup(controller.close)
         port = int(controller.address.split(":")[1])
-        connect = JsonArmLink.connect
+        connect = InsertControllerLink.connect
         real_connect = socket.socket.connect
 
         def loopback_only(sock, dest):
@@ -102,7 +102,7 @@ class InsertBridgeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.object(home, "PICO", Path(tmp)), patch.object(home, "check_controller_available"), \
                 patch.object(socket.socket, "connect", loopback_only), \
-                patch.object(JsonArmLink, "connect", lambda host, p: connect("127.0.0.1", port)), \
+                patch.object(InsertControllerLink, "connect", lambda host, p: connect("127.0.0.1", port)), \
                 patch.object(real_bridge, "_default_guard_factory", FakeGuard), \
                 patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
             home.return_to_insert("192.0.2.1:8080")
@@ -113,6 +113,7 @@ class InsertBridgeTest(unittest.TestCase):
                                        v=10, r=0, trajectory_connect=0)])
         self.assertTrue(any(e["event"] == "startup_pose_reached" and e["max_error_deg"] <= .3 for e in events))
         self.assertTrue(events[-1]["hold_confirmed"])
+        self.assertNotIn("set_arm_stop", [c["command"] for c in controller.calls])
 
 
 if __name__ == "__main__":
