@@ -8,10 +8,11 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 
 
 SERVER = "sdg"
-AGX = "agx@10.201.44.254"
+AGX = "agx@192.168.1.240"
 AGX_ROOT = "/home/agx/insert-real-online"
 ROOT = "/root/disk/Residual-RL/Insert/real-online"
 EXPO = "/root/disk/Residual-RL/EXPO-FT-libero90-task1"
@@ -64,7 +65,7 @@ def launch(check, resume):
                    else "exec bash scripts/train_online_insert.sh")
     if resume:
         learner_cmd += " --resume --run_name=" + shlex.quote(resume)
-    agx_cmd = (f"cd {AGX_ROOT} && export PYTHONPATH=/usr/lib/python3/dist-packages"
+    agx_cmd = (f"cd {AGX_ROOT} && export INSERT_SESSION_ID={secrets.token_hex(16)} PYTHONPATH=/usr/lib/python3/dist-packages"
                f'${{PYTHONPATH:+:$PYTHONPATH}} && exec {AGX_PYTHON} -u agx_robot.py'
                f" --host 127.0.0.1 --port {arm_port}")
     if check:
@@ -77,6 +78,13 @@ def launch(check, resume):
     prompted = set()
     arm_ready = False
     operator_ready = False
+    reconnect_at = None
+
+    def start_agx():
+        return ssh_session("agx", ["-o", "HostKeyAlias=192.168.123.171",
+                                   "-L", f"127.0.0.1:{pc_port}:127.0.0.1:{arm_port}"],
+                           AGX, with_token(agx_cmd), events)
+
     try:
         print("Starting learner on sdg..." if not check else "Checking SSH and rollout with a simulated arm and learner...")
         preflight = (f"if [ -n \"$(ss -Hltn 'sport = :{learner_port}')\" ]; then "
@@ -84,11 +92,17 @@ def launch(check, resume):
         sessions["learner"] = ssh_session("learner", ["-R", f"127.0.0.1:{arm_port}:127.0.0.1:{pc_port}"],
                                           SERVER, f"{preflight}; cd {ROOT} && {learner_cmd}", events)
         while True:
+            if reconnect_at is not None and time.monotonic() >= reconnect_at:
+                sessions["agx"] = start_agx()
+                reconnect_at = None
             key = None if check else read_key()
             if key == "q":
                 return
             if key and key in "rgtaocsf" and operator_ready:
-                sessions["agx"].stdin.write(key.encode("ascii"))
+                try:
+                    sessions["agx"].stdin.write(key.encode("ascii"))
+                except OSError:
+                    operator_ready = False  # EOF below handles the lost SSH session.
             try:
                 role, line = events.get(timeout=0.05)
             except queue.Empty:
@@ -97,22 +111,32 @@ def launch(check, resume):
                 status = sessions[role].wait(timeout=5)
                 if role == "learner" and not check and status == 0:
                     return
+                if role == "agx" and not check and "rollout" in sessions:
+                    sessions.pop("agx").stdin.close()
+                    prompted.discard("agx")
+                    operator_ready = arm_ready = False
+                    reconnect_at = time.monotonic() + 3
+                    print(f"AGX session lost (exit {status}); learner stays up. Reconnecting...", flush=True)
+                    continue
                 raise RuntimeError(f"{role} SSH session ended (exit {status}).")
             if role in {"agx", "rollout"} and line == TOKEN_REQUEST and role not in prompted:
-                sessions[role].stdin.write(token)
+                try:
+                    sessions[role].stdin.write(token)
+                except OSError:
+                    if role == "agx":
+                        continue  # The reader reports EOF and drives reconnection.
+                    raise
                 prompted.add(role)
                 continue
             print(f"[{role}] {line}", flush=True)
             if role == "learner" and "agx" not in sessions and (
                 f"EnvClient listening for rollout client on 127.0.0.1:{learner_port}" in line
             ):
-                sessions["agx"] = ssh_session(
-                    "agx", ["-o", "HostKeyAlias=192.168.123.171",
-                            "-L", f"127.0.0.1:{pc_port}:127.0.0.1:{arm_port}"],
-                    AGX, with_token(agx_cmd), events)
+                sessions["agx"] = start_agx()
             elif role == "agx" and not arm_ready and line == f"[agx] listening on 127.0.0.1:{arm_port}":
                 arm_ready = True
-                sessions["rollout"] = ssh_session("rollout", [], SERVER, with_token(rollout_cmd), events)
+                if "rollout" not in sessions:
+                    sessions["rollout"] = ssh_session("rollout", [], SERVER, with_token(rollout_cmd), events)
             elif role == "agx" and line.startswith("[agx] waiting for r |"):
                 operator_ready = True
             elif check and role == "learner" and line == "INSERT_LAUNCH_CHECK_OK":

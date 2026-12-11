@@ -2,7 +2,7 @@
 
 Captures D435i + D405, reads RM65 joints, and streams a clipped joint target.
 Drag-teach, pause and episode labels never send a joint-zero target.
-Nothing is written to disk.
+The one-click session keeps its pending outcome in AGX shared memory.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -48,6 +49,10 @@ OPEN_POSITION = 1000
 LOOPBACK = {"127.0.0.1", "::1"}
 LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 MAX_SENSOR_AGE_NS = 300_000_000
+
+
+class RolloutDisconnected(ConnectionError):
+    pass
 
 
 def _at_or_before(history, anchor_ns):
@@ -106,6 +111,10 @@ class RobotCore:
         # One owner for controller RPCs and for the decision to send a motion.
         self.command_lock = threading.Lock()
         self.clutch = bool(dry)
+        self.paused = False
+        self.motion_epoch = 0
+        self.controller_addr = None
+        self.next_probe = 0.0
         self.drag = False
         self.replan_hold = False
         self.waiting_reset = False
@@ -128,9 +137,13 @@ class RobotCore:
         self.joint_history = deque(maxlen=64)
         self.gripper_history = deque(maxlen=64)
         self.last_observation = None
+        self.outcome_marker = None
         self._q_deg = np.array([-6.41, -29.90, -31.74, 0.83, -96.71, -4.74], dtype=np.float64)
 
     def start(self, addr):
+        session_id = os.environ.get("INSERT_SESSION_ID")
+        if session_id:
+            self.restore_outcome(Path("/dev/shm") / ("insert-outcome-" + uuid.UUID(session_id).hex))
         if self.dry:
             print("[agx] dry robot: no controller and no cameras", flush=True)
             return
@@ -138,15 +151,40 @@ class RobotCore:
             sys.path.insert(0, str(VDO_ROOT))
         if DEPS_ROOT.is_dir() and str(DEPS_ROOT) not in sys.path:
             sys.path.insert(0, str(DEPS_ROOT))
-        from real.json_link import JsonArmLink, parse_real_addr
-
-        host, port = parse_real_addr(addr)
-        with self.command_lock:
-            self.link = JsonArmLink.connect(host, port, timeout_s=8.0)
-            self._stop_drag_unlocked(required=False)
-            self._q_deg = self._measured_deg_unlocked()
+        from real.json_link import parse_real_addr
+        self.controller_addr = parse_real_addr(addr)
         self.cameras = {"image": _Camera("D435I"), "wrist": _Camera("D405")}
-        print(f"[agx] controller {host}:{port} joints_deg {np.round(self._q_deg, 2).tolist()}", flush=True)
+
+    def restore_outcome(self, marker):
+        self.outcome_marker = marker
+        for key in ("f", "s"):
+            if marker.with_suffix("." + key).is_file():
+                self.latch = key
+                self.episode_closed = True
+                self.clutch = self.stop_confirmed = self.learner_released = False
+                break
+
+    def _connect_controller(self):
+        from real.json_link import JsonArmLink
+        return JsonArmLink.connect(*self.controller_addr, timeout_s=1.0)
+
+    def _disconnect_unlocked(self):
+        self.clutch = False
+        self.ready = False
+        self.stop_confirmed = False
+        self.gripper_confirmed = False
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+
+    def _prepare_controller_unlocked(self):
+        if not self.dry and self.link is None:
+            self.link = self._connect_controller()
+        if not self._request_controller_stop_unlocked():
+            raise RuntimeError("controller stop unconfirmed")
+        self._stop_drag_unlocked(required=self.drag)
+        self.drag = False
+        self._measured_deg_unlocked()
 
     def close(self):
         self.revoke("robot closed")
@@ -183,88 +221,138 @@ class RobotCore:
                 print("[agx] scene accepted; policy stays disabled until the learner finishes", flush=True)
             elif key == "g" and not self.waiting_reset and not self.episode_closed and self.learner_released:
                 if self.clutch:
-                    if not self._request_controller_stop_unlocked():
-                        self._fault_unlocked("pause stop was not confirmed")
-                        print(f"[agx] {self.fault}", flush=True)
-                        return
                     self.clutch = False
+                    self.paused = True
+                    self.motion_epoch += 1
+                    if not self._request_controller_stop_unlocked():
+                        self._disconnect_unlocked()
+                        print("[agx] paused; controller stop unconfirmed, waiting for reconnect", flush=True)
+                        return
                     print("[agx] clutch OFF", flush=True)
-                elif self.stop_confirmed and self.fault is None:
+                elif self.paused and self.stop_confirmed and self.fault is None:
+                    try:
+                        self._measured_deg_unlocked()
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        self._disconnect_unlocked()
+                        print(f"[agx] still paused; feedback unavailable: {exc}", flush=True)
+                        return
+                    self.paused = False
+                    self.motion_epoch += 1
                     self.clutch = True
                     print("[agx] clutch ON", flush=True)
                 else:
                     print("[agx] pause stays on; stop was not confirmed", flush=True)
-            elif key in {"s", "f"} and not self.waiting_reset and not self.episode_closed:
+            elif key in {"s", "f"} and self.learner_released and not self.waiting_reset and not self.episode_closed:
                 self._end_episode_unlocked(key)
 
-    def reset(self):
+    def reset(self, check_peer=lambda: None):
         with self.command_lock:
-            self._leave_drag_unlocked()
-            if self.drag:
-                raise RuntimeError(self.fault or "drag teach is still active")
-            if not self._request_controller_stop_unlocked():
-                self.fault = "set_arm_stop was not confirmed"
-                self.episode_closed = True
-                self.clutch = False
-                self.learner_released = False
-                raise RuntimeError(self.fault)
+            self.motion_epoch += 1
+            self.paused = False
             self.replan_hold = False
+            if self.outcome_marker is not None and self.latch in {"f", "s"}:
+                self.outcome_marker.with_suffix("." + self.latch).unlink(missing_ok=True)
             self.latch = None
             self.fault = None
-            self.episode_closed = False
+            self.episode_closed = True
             self.ready = False
             self.scene_ready = False
             self.scene_adjusted = False
             self.learner_released = False
-            self.waiting_reset = True
+            self.waiting_reset = False
             self.clutch = False
-        if not self._set_gripper(-1.0):
-            with self.command_lock:
-                self.fault = "gripper open command was not sent"
-                self.episode_closed = True
-                self.learner_released = False
-            raise RuntimeError(self.fault)
-        if self.dry:
-            with self.command_lock:
-                self.ready = True
-                self.scene_ready = True
-                self.waiting_reset = False
-                if not self.require_learner_release:
-                    self.learner_released = True
-                    self.clutch = True
-            return self.observe()
-        print("[agx] waiting for r | 摆好零件后按 r。学习者更新结束后才允许策略运动。回合中 g 暂停，t 拖动示教，a 标记场景被挪动，s 成功，f 失败，o 张开，c 闭合。", flush=True)
+        last_error = None
         while True:
-            with self.command_lock:
-                if self.ready:
+            check_peer()
+            try:
+                with self.command_lock:
+                    self._prepare_controller_unlocked()
+                    self.waiting_reset = True
+                    self.ready = self.dry
+                if not self.dry:
+                    print("[agx] waiting for r | 控制器已确认停止。摆好后按 r，夹爪将张开，策略等学习者放行。", flush=True)
+                while not self.ready:
+                    check_peer()
+                    time.sleep(0.05)
+                check_peer()
+                with self.command_lock:
                     self.waiting_reset = False
-                    break
-            time.sleep(0.05)
-        return self.observe()
+                    self._measured_deg_unlocked()
+                    if not self._set_gripper_unlocked(-1.0):
+                        raise RuntimeError("gripper open command was not sent")
+                    self.scene_ready = True
+                    self.episode_closed = False
+                    self.fault = None
+                    self.learner_released = self.dry and not self.require_learner_release
+                    self.clutch = self.learner_released
+                header, payload = self.observe()
+                if header["device_fault"]:
+                    raise RuntimeError(self.fault or "reset observation unavailable")
+                return header, payload
+            except RolloutDisconnected:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                with self.command_lock:
+                    self.waiting_reset = self.scene_ready = self.learner_released = False
+                    self.episode_closed = True
+                    if self.controller_addr is None:
+                        raise
+                    self._disconnect_unlocked()
+                if str(exc) != last_error:
+                    print(f"[agx] reset held; waiting for controller: {exc}", flush=True)
+                    last_error = str(exc)
+                time.sleep(1)
 
     def observe(self):
+        with self.command_lock:
+            epoch = self.motion_epoch
+            if self.episode_closed and self.last_observation is None and (self.fault or self.latch):
+                # A restarted endpoint cannot produce live observations for
+                # the previous episode. Rollout has its last genuine frame.
+                return dict(status="no_observation", device_fault=self.latch is None, done=True,
+                            success=self.latch == "s", mask=0.0, reward=float(self.latch == "s"), motion_enabled=False,
+                            scene_adjusted=False, paused=False, motion_epoch=epoch), b""
+            # Terminal metadata and paused heartbeats never become transitions.
+            cached = self.last_observation if self.episode_closed else None
+            if self.paused and self.link is None and not self.dry:
+                if time.monotonic() >= self.next_probe:
+                    try:
+                        self._prepare_controller_unlocked()
+                        print("[agx] controller reconnected and stop confirmed; press g to resume", flush=True)
+                    except (OSError, ValueError, RuntimeError):
+                        self._disconnect_unlocked()
+                        self.next_probe = time.monotonic() + 1
+                if self.link is None:
+                    cached = self.last_observation
         try:
-            if self.dry:
-                image, wrist = self._images()
-                state = self._state()
-                timestamps = {}
+            if cached is not None:
+                state, timestamps, payload = cached
             else:
-                image, wrist, state, timestamps = self._aligned_observation()
-            payload = pack_images(image, wrist)
-            self.last_observation = state, timestamps, payload
+                if self.dry:
+                    image, wrist = self._images()
+                    state = self._state()
+                    timestamps = {}
+                else:
+                    image, wrist, state, timestamps = self._aligned_observation()
+                payload = pack_images(image, wrist)
+                self.last_observation = state, timestamps, payload
         except (RuntimeError, ValueError, OSError) as exc:
-            self.revoke(f"observation unavailable: {exc}")
+            with self.command_lock:
+                if self.paused and isinstance(exc, OSError):
+                    print(f"[agx] paused; controller feedback lost: {exc}", flush=True)
+                    self._disconnect_unlocked()
+                elif not self.episode_closed:
+                    self._fault_unlocked(f"observation unavailable: {exc}")
             if self.last_observation is None:
                 raise
-            # The terminal reply lets the learner discard this episode. Its
-            # cached observation is never a new training sample.
             state, timestamps, payload = self.last_observation
         with self.command_lock:
-            device_fault = self.fault is not None
-            success = self.latch == "s" and not device_fault
-            labeled = self.latch in {"s", "f"} and not device_fault
+            labeled = self.latch in {"s", "f"}
+            device_fault = self.fault is not None and not labeled
+            success = self.latch == "s"
             done = labeled or device_fault
-            motion_enabled = self._motion_enabled_unlocked()
+            motion_enabled = epoch == self.motion_epoch and self._motion_enabled_unlocked()
+            paused = self.paused and not done
             scene_adjusted = self.scene_adjusted
             stop_confirmed = self.stop_confirmed
             learner_released = self.learner_released
@@ -283,6 +371,8 @@ class RobotCore:
             stop_confirmed=stop_confirmed,
             learner_released=learner_released,
             device_fault=device_fault,
+            paused=paused,
+            motion_epoch=epoch,
             **timestamps,
         )
         return header, payload
@@ -290,7 +380,9 @@ class RobotCore:
     def release_learner(self):
         """Enable policy motion after the scene is ready and the learner has finished."""
         with self.command_lock:
-            if (
+            if self.last_observation is not None and (self.episode_closed or self.paused):
+                pass  # Return the latched status; an old release cannot arm a new scene.
+            elif (
                 self.fault is not None
                 or self.drag
                 or self.episode_closed
@@ -298,28 +390,29 @@ class RobotCore:
                 or not self.scene_ready
             ):
                 raise RuntimeError("policy motion stays disabled")
-            self.learner_released = True
-            self.clutch = True
-            print("[agx] learner finished; policy motion enabled", flush=True)
+            else:
+                self.learner_released = True
+                self.clutch = True
+                print("[agx] learner finished; policy motion enabled", flush=True)
         return self.observe()
 
-    def step(self, action, mode):
+    def step(self, action, mode, motion_epoch=None):
         """POLICY moves. HOLD and a closed episode never send a joint target."""
         mode = CONTROL_POLICY if mode == CONTROL_POLICY else CONTROL_HOLD
         with self.command_lock:
             dragging = self.drag and not self.episode_closed and self.latch not in {"s", "f"}
             closed = self.episode_closed or self.latch in {"s", "f"} or self.fault is not None
-        if closed:
-            return self._pose_action(), CONTROL_HOLD
+            if closed or self.paused:
+                return self._cached_pose_unlocked(), CONTROL_HOLD
         if dragging:
             return self._human_action()
         if mode != CONTROL_POLICY:
             self._consume_replan_hold()
-            return self._pose_action(), CONTROL_HOLD
+            with self.command_lock:
+                return self._cached_pose_unlocked(), CONTROL_HOLD
         with self.command_lock:
-            if self._policy_blocked_unlocked():
-                # Already holding command_lock. Do not call _pose_action(); it takes the same lock.
-                return self._pose_unlocked(), CONTROL_HOLD
+            if self._policy_blocked_unlocked() or (motion_epoch is not None and motion_epoch != self.motion_epoch):
+                return self._cached_pose_unlocked(), CONTROL_HOLD
             try:
                 executed = self._execute_policy_unlocked(action)
             except Exception as exc:
@@ -327,7 +420,8 @@ class RobotCore:
                 print(f"[agx] {self.fault}", flush=True)
                 return self._cached_pose_unlocked(), CONTROL_HOLD
             if executed is None:
-                return self._pose_unlocked(), CONTROL_HOLD
+                self._fault_unlocked("gripper command failed")
+                return self._cached_pose_unlocked(), CONTROL_HOLD
             self.scene_adjusted = False
             return executed, CONTROL_POLICY
 
@@ -345,13 +439,17 @@ class RobotCore:
         time.sleep(1.0 / CONTROL_HZ)
         with self.command_lock:
             if self.episode_closed or self.latch in {"s", "f"} or self.fault is not None:
-                return self._pose_unlocked(), CONTROL_HOLD
+                return self._cached_pose_unlocked(), CONTROL_HOLD
             if self.dry and self.drag:
                 self._q_deg = self._q_deg + np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0])
             if not self.drag:
-                return self._pose_unlocked(), CONTROL_HOLD
+                return self._cached_pose_unlocked(), CONTROL_HOLD
             self.scene_adjusted = False
-            return self._pose_unlocked(), CONTROL_HUMAN
+            try:
+                return self._pose_unlocked(), CONTROL_HUMAN
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._fault_unlocked(f"drag feedback unavailable: {exc}")
+                return self._cached_pose_unlocked(), CONTROL_HOLD
 
     def _consume_replan_hold(self):
         with self.command_lock:
@@ -393,22 +491,36 @@ class RobotCore:
         return np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
 
     def _end_episode_unlocked(self, key):
+        self.motion_epoch += 1
+        self.paused = False
         self.latch = key
         self.episode_closed = True
         self.clutch = False
         self.replan_hold = False
-        self._leave_drag_unlocked()
+        if self.outcome_marker is not None:
+            # Atomic creation preserves the key across an SSH-owned AGX process
+            # restart, including a hangup while the stop RPC waits for its ACK.
+            try:
+                self.outcome_marker.with_suffix("." + key).touch(mode=0o600)
+            except OSError as exc:
+                print(f"[agx] outcome held in process memory only: {exc}", flush=True)
+        if self.drag:
+            self._leave_drag_unlocked()
         if not self._request_controller_stop_unlocked():
             self.fault = "episode stop was not confirmed"
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
     def _fault_unlocked(self, reason):
+        print(f"[agx] motion disabled: {reason}", flush=True)
+        self.motion_epoch += 1
+        self.paused = False
         self.fault = str(reason)
         self.episode_closed = True
         self.clutch = False
         self.replan_hold = False
         # A device or link fault is not a task failure. Leave latch unset.
-        self._leave_drag_unlocked()
+        if self.drag:
+            self._leave_drag_unlocked()
         self._request_controller_stop_unlocked()
 
     def _leave_drag_unlocked(self):
@@ -426,9 +538,11 @@ class RobotCore:
         """Ask the controller to stop. A reply is not a field-verified physical stop."""
         self.stop_requested = True
         self.stop_confirmed = False
-        if self.dry or self.link is None:
+        if self.dry:
             self.stop_confirmed = True
             return True
+        if self.link is None:
+            return False
         try:
             reply = self.link.rpc({"command": "set_arm_stop"}, timeout_s=1.0)
         except Exception as exc:
@@ -493,8 +607,10 @@ class RobotCore:
         return np.concatenate((joints, [self.gripper])).astype(np.float64)
 
     def _measured_deg_unlocked(self):
-        if self.dry or self.link is None:
+        if self.dry:
             return self._q_deg.copy()
+        if self.link is None:
+            raise ConnectionError("controller disconnected")
         raw = self.link.rpc({"command": "get_current_arm_state"}, timeout_s=1.0)
         from real.json_codec import decode_arm_state
         state = decode_arm_state(raw)
@@ -524,14 +640,18 @@ class RobotCore:
 
     def _set_gripper(self, intent):
         with self.command_lock:
+            if self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
+                return False
             return self._set_gripper_unlocked(intent)
 
     def _set_gripper_unlocked(self, intent):
         intent = gripper_intent(intent)
-        if self.dry or self.link is None:
+        if self.dry:
             self.gripper = intent
             self.gripper_confirmed = True
             return True
+        if self.link is None:
+            return False
         if intent == self.gripper and self.gripper_confirmed:
             return True
         position = CLOSE_POSITION if intent > 0 else OPEN_POSITION
@@ -549,10 +669,11 @@ class RobotCore:
 
     def _toggle_drag(self):
         with self.command_lock:
-            if self.waiting_reset or self.episode_closed:
+            if self.waiting_reset or self.episode_closed or self.paused or not self.learner_released:
                 print("[agx] drag ignored while the episode is closed or resetting", flush=True)
                 return
             starting = not self.drag
+            self.motion_epoch += 1
             if starting:
                 if not self._request_controller_stop_unlocked():
                     self._fault_unlocked("stop before drag-teach was not confirmed")
@@ -747,6 +868,12 @@ def _watch_link(robot, conn, accepted):
 
 
 def _serve_connection(robot, conn, peer, accepted):
+    def check_peer():
+        # reset can wait indefinitely for the operator. Release this connection
+        # if the rollout disappears while it is waiting to send the reset reply.
+        if select.select([conn], [], [], 0)[0]:
+            raise RolloutDisconnected("rollout disconnected or pipelined during reset")
+
     while True:
         try:
             header, _payload = recv_frame(conn)
@@ -769,7 +896,7 @@ def _serve_connection(robot, conn, peer, accepted):
             _handle_operator_key(robot, str(header["key"]))
             send_frame(conn, {"status": "success"})
         elif op == "reset":
-            obs_header, images = robot.reset()
+            obs_header, images = robot.reset(check_peer)
             send_frame(conn, obs_header, images)
         elif op == "release":
             try:
@@ -782,7 +909,8 @@ def _serve_connection(robot, conn, peer, accepted):
             obs_header, images = robot.observe()
             send_frame(conn, obs_header, images)
         elif op == "step":
-            action, action_type = robot.step(header.get("action"), header.get("mode", CONTROL_HOLD))
+            epoch = header.get("motion_epoch", None if robot.dry else -1)
+            action, action_type = robot.step(header.get("action"), header.get("mode", CONTROL_HOLD), epoch)
             send_frame(conn, {
                 "status": "success",
                 "action": action.tolist(),

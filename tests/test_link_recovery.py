@@ -1,0 +1,202 @@
+"""CPU-only fault injection. Every network socket points to loopback."""
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import agx_robot
+from agx_robot import RobotCore
+from experience_classes import commit_episode
+from insert_rollout import ArmClient, serve
+from train_insert_real import InsertClient
+from expo_ft.utils.log_utils import EpisodeState, TrainingStats
+from expo_ft.utils.loop_utils import EpisodeSink
+
+
+TARGET = [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, -1.0]
+
+
+class MemoryArm(RobotCore):
+    """Use the real control gates with an in-memory controller and two images."""
+    def __init__(self):
+        super().__init__(dry=False)
+        self.controller_addr = ("memory", 0)
+        self.online = True
+        self.writes = []
+
+    def _connect_controller(self):
+        if not self.online:
+            raise ConnectionRefusedError("offline")
+        link = Mock()
+        def rpc(msg, **kwargs):
+            if not self.online:
+                raise ConnectionResetError("unplugged")
+            return {"arm_stop": True, "command": msg["command"], "drag_teach": True}
+        link.rpc = rpc
+        link.send_only.side_effect = lambda msg: self.writes.append(msg["command"])
+        return link
+
+    def _measured_deg_unlocked(self):
+        if not self.online or self.link is None:
+            raise ConnectionResetError("feedback unplugged")
+        return self._q_deg.copy()
+
+    def _aligned_observation(self):
+        state = self._state()
+        image = np.zeros((224, 224, 3), dtype=np.uint8)
+        return image, image, state, {}
+
+    def _send_joints_unlocked(self, degrees):
+        self.writes.append("movej_canfd")
+        self._q_deg = degrees.copy()
+
+
+class Recovery(unittest.TestCase):
+    def test_failure_pause_and_transport(self):
+        robot = MemoryArm()
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        threading.Thread(target=agx_robot.serve, args=(robot, listener), daemon=True).start()
+        client = InsertClient("127.0.0.1", 0)
+        client._ensure_server()
+        arm = ArmClient("127.0.0.1", listener.getsockname()[1])
+        threading.Thread(target=serve, args=(arm, "127.0.0.1", client._server.socket.getsockname()[1]),
+                         daemon=True).start()
+        env, _ = client.create_env({})
+        try:
+            def reset_with_confirmation(*, disconnected=False):
+                writes = list(robot.writes)
+                result = []
+                worker = threading.Thread(target=lambda: result.append(client.reset(env)), daemon=True)
+                worker.start()
+                if disconnected:
+                    time.sleep(0.25)
+                    robot.on_key("r")
+                    self.assertFalse(robot.ready)
+                    self.assertEqual(writes, robot.writes)
+                    robot.online = True
+                deadline = time.monotonic() + 8
+                while not robot.waiting_reset and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(robot.waiting_reset)
+                self.assertEqual(writes, robot.writes)
+                self.assertFalse(robot.clutch)
+                robot.on_key("r")
+                worker.join(5)
+                self.assertEqual(len(result), 1)
+                self.assertFalse(robot.clutch)
+                self.assertTrue(client.release_policy(env)["motion_enabled"])
+                client.get_observation(env)
+
+            reset_with_confirmation()
+            self.assertEqual(client.step(env, TARGET)[1], "policy")
+            writes = list(robot.writes)
+            old_epoch = client.motion_epoch
+            robot.on_key("g")
+            robot.online = False
+            self.assertEqual(client.step(env, TARGET)[1], "hold")
+            client.get_observation(env)
+            self.assertTrue(client.paused)
+            self.assertFalse(client.get_info_for_step(env)[0])
+            robot.on_key("g")  # no confirmation can be queued while disconnected
+            robot.online = True
+            client.get_observation(env)
+            self.assertTrue(client.paused)
+            self.assertTrue(robot.stop_confirmed)
+            self.assertFalse(client.motion_enabled)
+            robot.on_key("g")
+            self.assertEqual(client.step(env, TARGET)[1], "hold")
+            self.assertEqual(writes, robot.writes)
+            client.get_observation(env)
+            self.assertNotEqual(client.motion_epoch, old_epoch)
+            self.assertEqual(client.step(env, TARGET)[1], "policy")
+
+            robot.online = False  # even the stop ACK is lost
+            robot.on_key("f")
+            robot.on_key("s")
+            self.assertEqual(client.step(env, TARGET)[1], "hold")
+            client.get_observation(env)
+            done, success, reward, mask = client.get_info_for_step(env)
+            self.assertEqual((done, success, reward, mask), (True, False, 0, 0))
+            self.assertFalse(client.device_fault)
+            stats, processor, lock = TrainingStats(), Mock(), threading.Lock()
+            sink = EpisodeSink(processor, lock, None, None, None, save_buffer=False,
+                               checkpoint_model=False, checkpoint_interval=0, start_step=0)
+            sink.record_transition(1, {"actions": TARGET})
+            sink.label_last(reward, mask, done)
+            commit_episode(sink, processor, lock, stats, EpisodeState(), {},
+                           success=success, device_fault=client.device_fault)
+            processor.on_episode_done.assert_called_once_with(False)
+            processor.insert_transition.assert_called_once_with(
+                dict(actions=TARGET, rewards=0.0, masks=0.0, dones=True))
+            self.assertEqual((stats.ep_count, list(stats.ep_successes)), (1, [0.0]))
+            robot.online = True
+            reset_with_confirmation()
+
+            # Drop the TCP reply after a policy action reached the controller.
+            original_exchange = arm._exchange
+            def lose_policy_reply(op, timeout, fields):
+                response = original_exchange(op, timeout, fields)
+                if op == "step" and fields.get("mode") == "policy":
+                    raise ConnectionResetError("lost policy reply")
+                return response
+            before = robot.writes.count("movej_canfd")
+            with patch.object(arm, "_exchange", side_effect=lose_policy_reply):
+                self.assertEqual(client.step(env, TARGET)[1], "hold")
+            client.get_observation(env)
+            self.assertTrue(client.device_fault)
+            self.assertFalse(client.motion_enabled)
+            self.assertEqual(robot.writes.count("movej_canfd"), before + 1)
+            reset_with_confirmation()
+
+            # Drop the learner-side WebSocket while a step is in flight.
+            def break_websocket(op, timeout, fields):
+                response = original_exchange(op, timeout, fields)
+                if op == "step" and fields.get("mode") == "policy":
+                    client._conn.socket.shutdown(socket.SHUT_RDWR)
+                return response
+            before = robot.writes.count("movej_canfd")
+            with patch.object(arm, "_exchange", side_effect=break_websocket):
+                self.assertEqual(client.step(env, TARGET)[1], "hold")
+            client.get_observation(env)
+            self.assertTrue(client.device_fault)
+            self.assertFalse(client.motion_enabled)
+            self.assertEqual(robot.writes.count("movej_canfd"), before + 1)
+            reset_with_confirmation()
+            robot.online = False
+            self.assertEqual(client.step(env, TARGET)[1], "hold")
+            client.get_observation(env)
+            self.assertTrue(client.device_fault)
+            reset_with_confirmation(disconnected=True)
+        finally:
+            client.close()
+
+    def test_pending_failure_survives_agx_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "session"
+            arm = MemoryArm()
+            arm.restore_outcome(marker)
+            arm.on_key("f")
+            restarted = RobotCore(dry=True)
+            restarted.restore_outcome(marker)
+            restarted.revoke("new rollout connection")
+            header, _ = restarted.observe()
+            self.assertTrue(header["done"])
+            self.assertFalse(header["success"] or header["device_fault"] or header["motion_enabled"])
+            self.assertEqual(header["status"], "no_observation")
+            restarted.on_key("g")
+            self.assertEqual(restarted.step(TARGET, "policy")[1], "hold")
+            restarted.reset()
+            self.assertFalse(marker.with_suffix(".f").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

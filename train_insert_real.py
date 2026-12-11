@@ -18,6 +18,7 @@ import jax
 import etils.epath as epath
 
 import wandb
+from websockets.exceptions import ConnectionClosed
 from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
@@ -103,9 +104,33 @@ config_flags.DEFINE_config_file(
 
 
 class InsertClient(EnvClient):
+    motion_epoch = -1
+    paused = False
+
     def _call_operation(self, operation, request, *, retry=False):
-        # A new rollout connection may belong to a different physical scene.
-        return super()._call_operation(operation, request, retry=False)
+        if operation == "step" and request.get("mode") == "policy":
+            request = dict(request, motion_epoch=self.motion_epoch)
+        recovering = False
+        while True:
+            try:
+                if recovering:
+                    super()._call_operation("hold_session", {}, retry=False)
+                response = super()._call_operation(operation, request, retry=False)
+                break
+            except RuntimeError as exc:
+                if not isinstance(exc.__cause__, (OSError, ConnectionClosed)):
+                    raise
+                if not recovering:
+                    logging.warning("Rollout connection lost during %s; waiting for reconnection", operation)
+                recovering = True
+                if operation == "step":
+                    request = dict(request, mode="hold", action=[])
+                elif operation == "release_policy":
+                    operation = "get_observation"
+        if operation == "get_observation":
+            self.motion_epoch = response["motion_epoch"]
+            self.paused = response["paused"]
+        return response
 
 
 class InsertEnvironment(EnvClientWrapper):
@@ -116,7 +141,7 @@ class InsertEnvironment(EnvClientWrapper):
 
     def _call(self, op_name, thunk):
         # The simulator recovery path implicitly resets and resumes the episode.
-        # Propagate a lost real session so its pending transitions die with it.
+        # InsertClient fences the real arm before recovering the transport.
         return thunk()
 
 
@@ -482,6 +507,8 @@ def main(_):
     transitions_at_episode_start = 0
     combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
     first_step_of_episode = True
+    previous_epoch = None
+    previous_state = None
 
     for i in tqdm.tqdm(
         range(start_step + int(resume_live_sim), FLAGS.max_steps + 1), smoothing=0.1, disable=not FLAGS.tqdm
@@ -493,6 +520,19 @@ def main(_):
 
         with timer.context("obs"):
             observation = env.get_observation()
+            if is_insert:
+                while env.client.paused:
+                    # Preserve the current episode without spending training
+                    # steps, writing duplicate frames or running the learner.
+                    time.sleep(0.25)
+                    observation = env.get_observation()
+                if previous_epoch is not None and previous_epoch != env.client.motion_epoch:
+                    action_plan.clear()
+                    sampler.on_human_takeover()
+                    if hold_baseline is None:
+                        hold_baseline = previous_state
+                previous_epoch = env.client.motion_epoch
+                previous_state = np.array(observation["state"], copy=True)
             
         # Observation history for the replan_steps < delay fallback (no-op otherwise).
         sampler.observe(observation)
@@ -681,6 +721,7 @@ def main(_):
             action_type = "policy"
             action_plan.clear()
             segment_id = 0
+            previous_epoch = None
             hold_baseline = None
 
         timer.tock("post_step")

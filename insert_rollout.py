@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import time
 
 import numpy as np
 from openpi_client import msgpack_numpy
@@ -36,6 +37,7 @@ class ArmClient:
         self.host = host
         self.port = port
         self.sock = None
+        self.last_observation = None
 
     def connect(self):
         self.close()
@@ -51,7 +53,7 @@ class ArmClient:
                 pass
             self.sock = None
 
-    def call(self, op, timeout=STEP_TIMEOUT_S, **fields):
+    def _exchange(self, op, timeout, fields):
         if self.sock is None:
             self.connect()
         token = os.environ.get("INSERT_ARM_TOKEN", "")
@@ -62,16 +64,32 @@ class ArmClient:
         header, payload = recv_frame(self.sock)
         if header.get("status") == "error":
             raise RuntimeError(header.get("message", op))
+        if header.get("status") == "no_observation" and self.last_observation is not None:
+            previous, payload = self.last_observation
+            header = {**previous, **header}
+        elif payload and "state" in header:
+            self.last_observation = (header, payload)
         return header, payload
 
-    def fault_and_stop(self):
-        """Ask AGX to hold, then drop the socket. Do not send the command again."""
+    def call(self, op, timeout=STEP_TIMEOUT_S, **fields):
         try:
-            if self.sock is not None:
-                self.call("fault", timeout=2, reason="rollout stopped")
-        except Exception:
-            pass
-        self.close()
+            return self._exchange(op, timeout, fields)
+        except OSError as exc:
+            print(f"[rollout] AGX connection lost during {op}: {exc}; holding", flush=True)
+        while True:
+            self.close()
+            time.sleep(1)
+            try:
+                self._exchange("fault", 8, {"reason": "rollout transport reconnected"})
+                # A lost reply leaves execution ambiguous. Never reissue motion
+                # or a release. reset itself requires a new operator confirmation.
+                if op == "step":
+                    return self._exchange("step", STEP_TIMEOUT_S, {"mode": CONTROL_HOLD})
+                if op == "release":
+                    return self._exchange("observe", STEP_TIMEOUT_S, {})
+                return self._exchange(op, timeout, fields)
+            except OSError:
+                continue
 
 
 def _observation(header, payload):
@@ -86,6 +104,9 @@ def _observation(header, payload):
 
 def handle(request, arm):
     op = request["operation"]
+    if op == "hold_session":
+        arm.call("fault", reason="learner transport reconnected")
+        return dict(status="success")
     if op == "create_env":
         arm.call("ping")
         return dict(env_id="insert-real", task_description=PROMPT)
@@ -110,7 +131,8 @@ def handle(request, arm):
                 raise ValueError("policy action must be 7 finite numbers")
             if np.max(np.abs(action[:6])) < 1e-8:
                 raise ValueError("refusing an all-zero joint target")
-            header, _payload = arm.call("step", mode=CONTROL_POLICY, action=action.tolist())
+            header, _payload = arm.call("step", mode=CONTROL_POLICY, action=action.tolist(),
+                                        motion_epoch=request["motion_epoch"])
         elif mode == CONTROL_HOLD:
             header, _payload = arm.call("step", mode=CONTROL_HOLD)
         else:
@@ -131,6 +153,8 @@ def handle(request, arm):
             motion_enabled=bool(header.get("motion_enabled", False)),
             scene_adjusted=bool(header.get("scene_adjusted", False)),
             device_fault=bool(header.get("device_fault", False)),
+            paused=header["paused"],
+            motion_epoch=header["motion_epoch"],
         )
         if op == "get_observation":
             body["observation"] = _observation(header, payload)
@@ -143,32 +167,24 @@ def handle(request, arm):
 
 
 def serve(arm, learner_host, learner_port):
-    """One learner session. A broken step is not sent again."""
+    """Reconnect the local learner WebSocket with motion revoked on AGX."""
     packer = msgpack_numpy.Packer()
-    arm.connect()
-    try:
-        with connect(f"ws://{learner_host}:{learner_port}", compression=None, max_size=None) as conn:
-            print(f"[rollout] connected to learner {learner_host}:{learner_port}", flush=True)
-            for message in conn:
-                request = msgpack_numpy.unpackb(message)
-                try:
-                    reply = handle(request, arm)
-                except Exception as exc:
-                    print(f"[rollout] {exc!r}", flush=True)
-                    reply = dict(status="error", message=str(exc))
+    while True:
+        try:
+            with connect(f"ws://{learner_host}:{learner_port}", compression=None, max_size=None) as conn:
+                print(f"[rollout] connected to learner {learner_host}:{learner_port}", flush=True)
+                for message in conn:
+                    request = msgpack_numpy.unpackb(message)
                     try:
-                        conn.send(packer.pack(reply))
-                    except Exception:
-                        pass
-                    if request.get("operation") == "step":
-                        arm.fault_and_stop()
-                        raise SystemExit(1)
-                    continue
-                conn.send(packer.pack(reply))
-    except (OSError, ConnectionClosed) as exc:
-        print(f"[rollout] link closed ({exc}); holding and not replaying the last command", flush=True)
-        arm.fault_and_stop()
-        raise SystemExit(1)
+                        reply = handle(request, arm)
+                    except (ValueError, RuntimeError, KeyError) as exc:
+                        reply = dict(status="error", message=str(exc))
+                    conn.send(packer.pack(reply))
+        except (OSError, ConnectionClosed) as exc:
+            print(f"[rollout] learner transport unavailable: {exc}", flush=True)
+        finally:
+            arm.close()  # AGX revokes motion on peer EOF.
+        time.sleep(1)
 
 
 def main():
