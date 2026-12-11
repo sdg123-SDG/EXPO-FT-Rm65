@@ -108,10 +108,13 @@ class InsertClient(EnvClient):
     paused = False
     observation_log = None
     last_issue_ns = None
+    frame_pair = None
+    step_receipt = None
 
     def _call_operation(self, operation, request, *, retry=False):
         if operation == "step":
-            request = dict(request, motion_epoch=self.motion_epoch)
+            request = dict(request, motion_epoch=self.motion_epoch, frame_pair=self.frame_pair)
+            self.step_receipt = None
         recovering = False
         while True:
             try:
@@ -130,6 +133,7 @@ class InsertClient(EnvClient):
                 elif operation == "release_policy":
                     operation = "get_observation"
         if operation == "get_observation":
+            self.frame_pair = response.get("frame_pair")
             self.motion_epoch = response["motion_epoch"]
             self.paused = response["paused"]
             issue = response.get("observation_issue")
@@ -142,6 +146,11 @@ class InsertClient(EnvClient):
                     except OSError:
                         logging.exception("Could not save the observation diagnostic")
                 self.last_issue_ns = issue["time_ns"]
+        if operation == "step" and response["action_type"] in {"policy", "human"}:
+            receipt = response["step_receipt"]
+            if not receipt or [receipt["image_ns"], receipt["wrist_ns"]] != self.frame_pair:
+                raise RuntimeError("executed step does not match the learner's observation")
+            self.step_receipt = receipt
         return response
 
 
@@ -678,6 +687,8 @@ def main(_):
                 control_time=time.time(),
             )
             # Queued only; the buffer insert happens before the next update or at episode end.
+            if is_insert:
+                transition["step_receipt"] = env.client.step_receipt
             sink.record_transition(i, transition)
             transitions_since_update += 1
 

@@ -28,6 +28,12 @@ from experience_classes import (
 )
 from protocol import clip_joint_command, pack_images, pad_square, recv_frame, send_frame, unpack_images
 
+
+def send_observed_step(sock, request):
+    send_frame(sock, {"op": "observe", "for_step": True})
+    obs, _ = recv_frame(sock)
+    send_frame(sock, dict(request, frame_pair=obs.get("frame_pair"), motion_epoch=obs["motion_epoch"]))
+
 DATASET = Path("/root/disk/Residual-RL/EXPO-FT-libero90-task1/data/hf_lerobot/local/insert_gripper_direction")
 SESSION = Path("/root/disk/Residual-RL/Insert/20261206_143548_157161/transport.jsonl")
 PYTHON = Path("/root/disk/Residual-RL/EXPO-FT-libero90-task1/.venv/bin/python")
@@ -101,13 +107,13 @@ def test_dry_robot_roundtrip():
         send_frame(sock, {"op": "reset"})
         header, payload = recv_frame(sock)
         assert header["done"] is False and len(payload) == 224 * 224 * 3 * 2
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.1, -0.2, 0.3, 0.0, -0.4, 0.2, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.1, -0.2, 0.3, 0.0, -0.4, 0.2, 1.0]})
         stepped, _ = recv_frame(sock)
         assert stepped["action_type"] == "policy"
         assert abs(stepped["action"][6] - 1.0) < 1e-6
         send_frame(sock, {"op": "operator", "key": "t"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "hold"})
+        send_observed_step(sock, {"op": "step", "mode": "hold"})
         human, _ = recv_frame(sock)
         assert human["action_type"] == "human"
         send_frame(sock, {"op": "operator", "key": "s"})
@@ -140,18 +146,18 @@ def test_hold_pause_teach_and_label():
         sock = _connect(port)
         send_frame(sock, {"op": "reset"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
         moved, _ = recv_frame(sock)
         assert moved["action_type"] == "policy"
         held_at = moved["action"][:6]
         started = time.perf_counter()
-        send_frame(sock, {"op": "step", "mode": "hold", "action": [0, 0, 0, 0, 0, 0, 0]})
+        send_observed_step(sock, {"op": "step", "mode": "hold", "action": [0, 0, 0, 0, 0, 0, 0]})
         held, _ = recv_frame(sock)
         assert held["action_type"] == "hold"
         assert np.allclose(held["action"][:6], held_at)
         send_frame(sock, {"op": "operator", "key": "g"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
         paused, _ = recv_frame(sock)
         assert time.perf_counter() - started < 1.0
         assert paused["action_type"] == "hold"
@@ -162,24 +168,24 @@ def test_hold_pause_teach_and_label():
         recv_frame(sock)
         send_frame(sock, {"op": "observe"})
         before, _ = recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "hold"})
+        send_observed_step(sock, {"op": "step", "mode": "hold"})
         human, _ = recv_frame(sock)
         assert human["action_type"] == "human"
         assert human["action"][0] > before["state"][0] + np.deg2rad(0.2)
         send_frame(sock, {"op": "operator", "key": "t"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
         blocked, _ = recv_frame(sock)
         assert blocked["action_type"] == "hold"
         assert np.allclose(blocked["action"][:6], human["action"][:6])
-        send_frame(sock, {"op": "step", "mode": "hold"})
+        send_observed_step(sock, {"op": "step", "mode": "hold"})
         recv_frame(sock)
         send_frame(sock, {"op": "observe"})
         armed, _ = recv_frame(sock)
         assert armed["motion_enabled"] is True and armed["done"] is False
         send_frame(sock, {"op": "operator", "key": "s"})
         recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [1.0, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [1.0, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
         ended, _ = recv_frame(sock)
         assert ended["action_type"] == "hold"
         assert np.allclose(ended["action"][:6], human["action"][:6])
@@ -212,7 +218,7 @@ def test_zero_target_does_not_move():
         sock = _connect(port)
         send_frame(sock, {"op": "reset"})
         first, _ = recv_frame(sock)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0, 0, 0, 0, 0, 0, -1]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0, 0, 0, 0, 0, 0, -1]})
         refused, _ = recv_frame(sock)
         assert refused["action_type"] == "hold"
         assert np.allclose(refused["action"][:6], first["state"][:6])
@@ -452,7 +458,7 @@ def test_learner_wait_is_not_a_disconnect():
         waiting, _ = recv_frame(sock)
         assert waiting["motion_enabled"] is False and waiting["learner_released"] is False
         time.sleep(2.5)
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
         held, _ = recv_frame(sock)
         assert held["action_type"] == "hold"
         send_frame(sock, {"op": "status"})
@@ -532,7 +538,7 @@ def test_label_exits_drag_and_disconnect_revokes():
         send_frame(sock, {"op": "status"})
         status, _ = recv_frame(sock)
         assert status["drag"] is False and status["stop_requested"] is True and status["episode_closed"] is True
-        send_frame(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
+        send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]})
         stepped, _ = recv_frame(sock)
         assert stepped["action_type"] == "hold"
         sock.close()
@@ -574,13 +580,14 @@ def test_d435i_anchor_pairs_only_preceding_samples():
     ms = 1_000_000
     def camera(samples):
         cam = _Camera.__new__(_Camera)
-        cam.changed = threading.Condition()
+        cam.pipe = Mock()
+        cam.pipe.wait_for_frames.side_effect = RuntimeError("simulated camera timeout")
         cam.frames = deque((now + offset * ms, np.full((480, 640, 3), pixel, dtype=np.uint8))
                            for offset, pixel in samples)
         return cam
 
     robot = RobotCore(dry=False)
-    robot.cameras = {"image": camera([(-75, 1), (-50, 2)]), "wrist": camera([(-65, 3), (-40, 4)])}
+    robot.cameras = {"image": camera([(-75, 1), (-50, 2)]), "wrist": camera([(-55, 3), (-40, 4)])}
     robot.joint_history.append((now - 60 * ms, np.full(6, -30.0)))
     robot.gripper_history.extend([(now - 70 * ms, -1.0), (now - 40 * ms, 1.0)])
     with patch.object(robot, "_measured_deg_unlocked"), patch("agx_robot.time.time_ns", return_value=now):
@@ -589,7 +596,7 @@ def test_d435i_anchor_pairs_only_preceding_samples():
         assert (image[112,112,0], wrist[112,112,0]) == (2, 3)
         assert header["wrist_ns"] <= header["image_ns"] and header["feedback_ns"] <= header["image_ns"]
         np.testing.assert_allclose(header["state"], [*np.deg2rad([-30.0]*6), -1])
-        robot.cameras["wrist"] = camera([(-40, 4)])
+        robot.cameras["wrist"] = camera([])
         held, _ = robot.observe()
         assert held["paused"] and not held["device_fault"] and not held["done"] and not held["motion_enabled"]
         assert "D405" in held["observation_issue"]["detail"]

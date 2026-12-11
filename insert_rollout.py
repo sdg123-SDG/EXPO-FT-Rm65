@@ -134,9 +134,10 @@ def handle(request, arm):
             if np.max(np.abs(action[:6])) < 1e-8:
                 raise ValueError("refusing an all-zero joint target")
             header, _payload = arm.call("step", mode=CONTROL_POLICY, action=action.tolist(),
-                                        motion_epoch=request["motion_epoch"])
+                                        motion_epoch=request["motion_epoch"], frame_pair=request.get("frame_pair"))
         elif mode == CONTROL_HOLD:
-            header, _payload = arm.call("step", mode=CONTROL_HOLD, motion_epoch=request.get("motion_epoch", -1))
+            header, _payload = arm.call("step", mode=CONTROL_HOLD, motion_epoch=request.get("motion_epoch", -1),
+                                        frame_pair=request.get("frame_pair"))
         else:
             raise ValueError(f"unsupported control mode {mode}")
         executed = np.asarray(header["action"], dtype=np.float64).reshape(-1)
@@ -144,9 +145,9 @@ def handle(request, arm):
             raise ValueError("AGX returned an invalid executed action")
         if header["action_type"] not in {CONTROL_POLICY, CONTROL_HUMAN, CONTROL_HOLD}:
             raise ValueError(f"unexpected action_type {header['action_type']}")
-        return dict(action=executed, action_type=header["action_type"])
+        return dict(action=executed, action_type=header["action_type"], step_receipt=header.get("step_receipt"))
     if op in {"get_observation", "get_info_for_step"}:
-        header, payload = arm.call("observe")
+        header, payload = arm.call("observe", for_step=(op == "get_observation"))
         body = dict(
             done=bool(header["done"]),
             success=bool(header["success"]),
@@ -157,6 +158,7 @@ def handle(request, arm):
             device_fault=bool(header.get("device_fault", False)),
             paused=header["paused"],
             motion_epoch=header["motion_epoch"],
+            frame_pair=header.get("frame_pair"),
             observation_issue=header.get("observation_issue"),
         )
         if op == "get_observation":

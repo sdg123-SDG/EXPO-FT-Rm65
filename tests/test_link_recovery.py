@@ -1,5 +1,6 @@
 """CPU-only fault injection. Every network socket points to loopback."""
 import json
+import pickle
 import socket
 import sys
 import tempfile
@@ -55,7 +56,8 @@ class MemoryArm(RobotCore):
     def _aligned_observation(self):
         state = self._state()
         image = np.zeros((224, 224, 3), dtype=np.uint8)
-        return image, image, state, {}
+        stamp = time.time_ns()
+        return image, image, state, dict(image_ns=stamp, wrist_ns=stamp-1)
 
     def _send_joints_unlocked(self, degrees):
         self.writes.append("movej_canfd")
@@ -106,7 +108,30 @@ class Recovery(unittest.TestCase):
                 client.get_observation(env)
 
             reset_with_confirmation()
-            self.assertEqual(client.step(env, TARGET)[1], "policy")
+            receipts = []
+            with tempfile.TemporaryDirectory() as directory:
+                writer = EpisodeSink(Mock(), threading.Lock(), None, directory, None, save_buffer=True,
+                                     checkpoint_model=False, checkpoint_interval=0, start_step=0)
+                for i in range(8):
+                    observation = client.get_observation(env)
+                    action, kind = client.step(env, TARGET)
+                    self.assertEqual(kind, "policy")
+                    receipts.append(client.step_receipt)
+                    writer.record_transition(i, dict(observations=observation, actions=action,
+                                                     step_receipt=client.step_receipt))
+                    self.assertEqual(client.step(env, TARGET)[1], "hold")  # consumed pair
+                writer.label_last(0., 0., True)
+                writer.flush_all()
+                records = [pickle.loads(p.read_bytes()) for p in sorted(Path(directory, "buffers").glob("*.pkl"))]
+                self.assertEqual([r["step_receipt"] for r in records], receipts)
+                for record in records:
+                    for view in ("image", "wrist_image"):
+                        self.assertEqual(record["observations"][view].shape, (224, 224, 3))
+            self.assertEqual([r["step_number"] for r in receipts], list(range(1, 9)))
+            for key in ("image_ns", "wrist_ns"):
+                stamps = [r[key] for r in receipts]
+                self.assertEqual(stamps, sorted(set(stamps)))
+            self.assertEqual(robot.writes.count("movej_canfd"), len(receipts))
             writes = list(robot.writes)
             old_epoch = client.motion_epoch
             robot.on_key("g")

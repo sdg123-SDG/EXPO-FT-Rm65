@@ -138,6 +138,7 @@ class RobotCore:
         self.clutch = bool(dry)
         self.paused = False
         self.motion_epoch = 0
+        self.recorded_steps = 0
         self.controller_addr = None
         self.next_probe = 0.0
         self.drag = False
@@ -321,6 +322,7 @@ class RobotCore:
 
     def reset(self, check_peer=lambda: None):
         with self.command_lock:
+            self.recorded_steps = 0
             self.motion_epoch += 1
             self.paused = False
             self.replan_hold = False
@@ -408,7 +410,8 @@ class RobotCore:
                 if self.dry:
                     image, wrist = self._images()
                     state = self._state()
-                    timestamps = {}
+                    stamp = time.time_ns()
+                    timestamps = dict(image_ns=stamp, wrist_ns=stamp, feedback_ns=stamp)
                 else:
                     image, wrist, state, timestamps = self._aligned_observation()
                 payload = pack_images(image, wrist)
@@ -735,7 +738,10 @@ class RobotCore:
             self._measured_deg_unlocked()
             feedback_ns = self.joint_history[-1][0]
         # Camera waits never hold the operator's controller lock.
-        anchor_ns, image = self.cameras["image"].frame_at(feedback_ns, anchor=True)
+        # Arm both views for this observation. A preceding wrist image must
+        # itself be newer than the step's feedback read, not from the last step.
+        wrist_ready = self.cameras["wrist"].cover(feedback_ns, "D405")
+        anchor_ns, image = self.cameras["image"].frame_at(wrist_ready, anchor=True)
         wrist_ns, wrist = self.cameras["wrist"].frame_at(anchor_ns, anchor=False)
         lock_start = time.monotonic_ns()
         with self.command_lock:
@@ -896,42 +902,31 @@ class _Camera:
         self.pipe.start(config)
         self.global_time = rs.timestamp_domain.global_time
         self.frames = deque(maxlen=16)
-        self.changed = threading.Condition()
-        self.alive = True
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
 
-    def _run(self):
-        while self.alive:
+    def cover(self, timestamp, source):
+        deadline = time.monotonic() + MAX_SENSOR_AGE_NS / 1e9
+        while not self.frames or self.frames[-1][0] < timestamp:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms < 1:
+                raise ObservationUnavailable(f"{source}: no fresh global-time frame covering {timestamp}")
             try:
-                frame = self.pipe.wait_for_frames(1000).get_color_frame()
-            except RuntimeError:
-                continue
+                frame = self.pipe.wait_for_frames(remaining_ms).get_color_frame()
+            except RuntimeError as exc:
+                raise ObservationUnavailable(f"{source}: frame wait failed for {timestamp}: {exc}") from exc
             if not frame or frame.get_frame_timestamp_domain() != self.global_time:
                 continue
             stamp = round(frame.get_timestamp() * 1_000_000)
-            rgb = np.asanyarray(frame.get_data())[:, :, ::-1].copy()
-            with self.changed:
-                if self.frames and stamp <= self.frames[-1][0]:
-                    continue
+            if not self.frames or stamp > self.frames[-1][0]:
+                rgb = np.asanyarray(frame.get_data())[:, :, ::-1].copy()
                 self.frames.append((stamp, rgb))
-                self.changed.notify_all()
+        return next(stamp for stamp, _ in self.frames if stamp >= timestamp)
 
     def frame_at(self, timestamp, *, anchor):
         # Wait until this stream covers the requested instant. Only the base
         # camera advances the anchor; the wrist always looks backwards.
         source = "D435i" if anchor else "D405"
-        with self.changed:
-            covered = self.changed.wait_for(
-                lambda: self.frames and self.frames[-1][0] >= timestamp,
-                timeout=MAX_SENSOR_AGE_NS / 1e9,
-            )
-            if not covered:
-                newest = self.frames[-1][0] if self.frames else None
-                age_ms = None if newest is None else round((time.time_ns() - newest) / 1e6, 1)
-                raise ObservationUnavailable(f"{source}: no global-time frame covering {timestamp}, "
-                                             f"latest_ns={newest}, age_ms={age_ms}")
-            sample = self.frames[-1] if anchor else _at_or_before(self.frames, timestamp, source)
+        self.cover(timestamp, source)
+        sample = self.frames[-1] if anchor else _at_or_before(self.frames, timestamp, source)
         stamp, image = sample
         age_ns = time.time_ns() - stamp
         if not 0 <= age_ns <= MAX_SENSOR_AGE_NS:
@@ -941,7 +936,6 @@ class _Camera:
         return sample
 
     def close(self):
-        self.alive = False
         try:
             self.pipe.stop()
         except Exception:
@@ -1037,6 +1031,8 @@ def _watch_link(robot, conn, accepted):
 
 
 def _serve_connection(robot, conn, peer, accepted):
+    pending_pair = None
+    last_pair = (0, 0)
     def check_peer():
         # reset can wait indefinitely for the operator. Release this connection
         # if the rollout disappears while it is waiting to send the reset reply.
@@ -1065,6 +1061,7 @@ def _serve_connection(robot, conn, peer, accepted):
             _handle_operator_key(robot, str(header["key"]))
             send_frame(conn, {"status": "success"})
         elif op == "reset":
+            pending_pair = None
             obs_header, images = robot.reset(check_peer)
             send_frame(conn, obs_header, images)
         elif op == "release":
@@ -1076,14 +1073,33 @@ def _serve_connection(robot, conn, peer, accepted):
             send_frame(conn, obs_header, images)
         elif op == "observe":
             obs_header, images = robot.observe()
+            if header.get("for_step"):
+                pending_pair = None
+                if not (obs_header["done"] or obs_header["paused"] or obs_header.get("observation_cached")):
+                    pair = (obs_header["image_ns"], obs_header["wrist_ns"])
+                    if all(now > old for now, old in zip(pair, last_pair)):
+                        pending_pair = (pair, obs_header["motion_epoch"])
+                        obs_header["frame_pair"] = pair
             send_frame(conn, obs_header, images)
         elif op == "step":
             epoch = header.get("motion_epoch", None if robot.dry else -1)
-            action, action_type = robot.step(header.get("action"), header.get("mode", CONTROL_HOLD), epoch)
+            issued, pending_pair = pending_pair, None
+            receipt = None
+            if issued is not None and list(issued[0]) == header.get("frame_pair") and epoch == issued[1]:
+                action, action_type = robot.step(header.get("action"), header.get("mode", CONTROL_HOLD), epoch)
+                if action_type in {CONTROL_POLICY, CONTROL_HUMAN}:
+                    last_pair = issued[0]
+                    robot.recorded_steps += 1
+                    receipt = dict(step_number=robot.recorded_steps, image_ns=last_pair[0], wrist_ns=last_pair[1],
+                                   action_completed_ns=time.time_ns())
+            else:
+                with robot.command_lock:
+                    action, action_type = robot._cached_pose_unlocked(), CONTROL_HOLD
             send_frame(conn, {
                 "status": "success",
                 "action": action.tolist(),
                 "action_type": action_type,
+                "step_receipt": receipt,
             })
         elif op == "fault":
             robot.revoke(str(header.get("reason", "rollout fault")))
