@@ -68,8 +68,9 @@ def launch(check, resume, warmup_from=()):
                    else "exec bash scripts/train_online_insert.sh")
     if resume:
         learner_cmd += " --resume --run_name=" + shlex.quote(resume)
-    if warmup_from:
-        learner_cmd += " --warmup_from=" + shlex.quote(",".join(warmup_from))
+    elif not check:
+        sources = warmup_from or ("insert_warmup_10",)
+        learner_cmd += " --warmup_from=" + shlex.quote(",".join(sources))
     agx_cmd = (f"cd {AGX_ROOT} && export INSERT_SESSION_ID={secrets.token_hex(16)} PYTHONPATH=/usr/lib/python3/dist-packages"
                f'${{PYTHONPATH:+:$PYTHONPATH}} && exec {AGX_PYTHON} -u agx_robot.py'
                f" --host 127.0.0.1 --port {arm_port}")
