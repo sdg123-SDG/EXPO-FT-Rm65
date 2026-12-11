@@ -124,7 +124,8 @@ class Recovery(unittest.TestCase):
                     self.assertEqual([row["dones"] for row in rows], [False]*4 + [True])
                     self.assertEqual(rows[-1]["rewards"], 1.)
                     self.assertTrue(reader.is_alive())
-                    robot.reset()
+                    with self.assertRaisesRegex(agx_robot.RolloutDisconnected, "operator requested exit"):
+                        robot.reset()
                     reader.join(2)
                     self.assertFalse(reader.is_alive())
 

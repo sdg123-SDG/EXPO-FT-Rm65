@@ -148,6 +148,7 @@ class RobotCore:
         self.ready = False
         self.latch = None
         self.labeled_episode_reset = threading.Event()
+        self.quitting_after_label = False
         self.episode_closed = False
         self.fault = None
         self.gripper = -1.0
@@ -345,6 +346,8 @@ class RobotCore:
                 self.outcome_marker.with_suffix("." + self.latch).unlink(missing_ok=True)
             self.latch = None
             self.labeled_episode_reset.set()
+            if self.quitting_after_label:
+                raise RolloutDisconnected("labeled episode saved; operator requested exit")
             self.observation_issue = None
             self.fault = None
             self.episode_closed = True
@@ -1010,6 +1013,7 @@ def _keyboard(robot):
                         # The learner requests reset only after it has saved this label's replay.
                         with robot.command_lock:
                             pending = robot.latch is not None
+                            robot.quitting_after_label = pending
                         if pending:
                             print("[agx] episode labeled; waiting for replay save before exit", flush=True)
                             robot.labeled_episode_reset.wait()
