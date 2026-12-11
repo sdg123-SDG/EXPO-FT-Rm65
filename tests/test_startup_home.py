@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agx_robot import RobotCore
+from agx_robot import RobotCore, RolloutDisconnected
 from scripts import insert_startup_home as home
 from scripts import start_insert as launcher
 
@@ -39,12 +39,80 @@ class StartupRouting(unittest.TestCase):
         popen.assert_called_once()
         popen.return_value.wait.assert_called_once()
         self.assertFalse(robot.clutch or robot.ready)
+        self.assertTrue(robot.home_hold_pending)
+
+    def test_home_timeout_retries_only_joint_readback(self):
+        robot, _ = self.start()
+        joints = np.array(home.TARGET_CONTROLLER_DEG)
+        link = Mock()
+        attempts = []
+        def peer():
+            attempts.append(robot.waiting_reset)
+            if robot.waiting_reset:
+                self.assertTrue(robot.stop_confirmed)
+                self.assertFalse(robot.clutch or robot.ready or robot.learner_released)
+                raise RolloutDisconnected("reached waiting for r")
+            if len(attempts) > 3:
+                self.fail("reset did not reach operator confirmation")
+        with patch.object(robot, "_connect_controller", return_value=link), \
+                patch.object(robot, "_measured_deg_unlocked", side_effect=[TimeoutError("no feedback")] + [joints]*4):
+            with self.assertRaisesRegex(RolloutDisconnected, "reached waiting for r"):
+                robot.reset(peer)
+        self.assertFalse(robot.home_hold_pending)
+        link.rpc.assert_not_called()
+
+    def test_stable_pose_outside_home_tolerance_does_not_release_policy(self):
+        robot, _ = self.start()
+        link = robot.link = Mock()
+        with patch.object(robot, "_measured_deg_unlocked", return_value=np.array(home.TARGET_CONTROLLER_DEG) + 1):
+            with self.assertRaises(TimeoutError):
+                robot._prepare_controller_unlocked()
+        self.assertTrue(robot.home_hold_pending)
+        self.assertFalse(robot.stop_confirmed or robot.waiting_reset or robot.clutch)
+        robot.close()
+        link.rpc.assert_not_called()
+
+    def test_sdk_reset_with_silent_slow_stop(self):
+        robot, _ = self.start()
+        try:
+            from insert_controller_link import InsertControllerLink
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"real", "real.json_link"}:
+                raise
+            self.skipTest("AGX controller SDK is not installed")
+        from replay_joint_commands import MemorySocket
+
+        wire = MemorySocket()
+        # Raw millidegrees from the 21:40 successful startup inventory.
+        wire.feedback = [-6425, -29910, -31695, 828, -96675, -4902]
+        commands = []
+        def send(packet):
+            command = json.loads(packet)["command"]
+            commands.append(command)
+            if command == "set_arm_slow_stop":
+                raise TimeoutError("no slow-stop reply")
+            MemorySocket.sendall(wire, packet)
+        wire.sendall = send
+        def operator():
+            self.assertNotIn("set_arm_slow_stop", commands)
+            if robot.waiting_reset and not robot.ready:
+                self.assertGreaterEqual(len(commands), 3)
+                self.assertEqual(set(commands), {"get_current_arm_state"})
+                self.assertFalse(robot.clutch or robot.learner_released)
+                robot.on_key("r")
+        with patch.object(robot, "_connect_controller", return_value=InsertControllerLink(wire)), \
+                patch.object(robot, "observe", return_value=({"device_fault": False}, b"")):
+            robot.reset(operator)
+        self.assertTrue(robot.ready)
+        self.assertFalse(robot.clutch or robot.learner_released)
+        self.assertEqual([c for c in commands if c != "get_current_arm_state"], ["set_gripper_position"])
 
     def test_reconnect_and_simulated_launch_skip_home(self):
         for dry, reattach in [(False, True), (True, False), (True, True)]:
             with self.subTest(dry=dry, reattach=reattach):
-                _, popen = self.start(dry=dry, reattach=reattach)
+                robot, popen = self.start(dry=dry, reattach=reattach)
                 popen.assert_not_called()
+                self.assertFalse(robot.home_hold_pending)
 
     def test_failed_worker_blocks_rollout(self):
         with self.assertRaisesRegex(RuntimeError, "rollout disabled"):

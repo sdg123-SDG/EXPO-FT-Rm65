@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+from scripts.insert_startup_home import HOME_TOLERANCE_DEG, TARGET_CONTROLLER_DEG
+
 from protocol import (
     AGX_PORT,
     CONTROL_HZ,
@@ -138,6 +140,10 @@ class RobotCore:
         self.stop_requested = False
         self.stop_confirmed = True
         self.held_degrees = None
+        self.home_hold_pending = False
+        # None: no outstanding command; False: sent without a matching ACK;
+        # True: ACK received, still waiting for fresh, settled joint feedback.
+        self.slow_stop_acknowledged = None
         self.scene_ready = False
         self.scene_adjusted = False
         # Real episodes stay disabled until the learner finishes its update.
@@ -185,6 +191,7 @@ class RobotCore:
             raise
         if status:
             raise RuntimeError(f"Insert startup return failed (exit {status}); rollout disabled")
+        self.home_hold_pending = True
 
     def restore_outcome(self, marker):
         self.outcome_marker = marker
@@ -200,7 +207,8 @@ class RobotCore:
         return InsertControllerLink.connect(*self.controller_addr, timeout_s=1.0)
 
     def _disconnect_unlocked(self):
-        self.held_degrees = None
+        # Retain a verified hold only as a readback reference. Every policy
+        # send and drag start invalidates it before the controller can move.
         self.clutch = False
         self.ready = False
         self.stop_confirmed = False
@@ -214,10 +222,36 @@ class RobotCore:
             raise RolloutDisconnected("robot endpoint is closing")
         if not self.dry and self.link is None:
             self.link = self._connect_controller()
-        if self.held_degrees is not None and self.stop_confirmed and not self.drag:
-            # Normal episode reset on the same connection. Verify the pose;
-            # never issue another stop or drive back to an old target.
+        if self.home_hold_pending:
+            self.stop_confirmed = False
+            self.held_degrees = self._verify_hold_unlocked(TARGET_CONTROLLER_DEG, tolerance=HOME_TOLERANCE_DEG)
+            self.home_hold_pending = False
+            self.stop_confirmed = True
+            return
+        if self.held_degrees is not None and not self.drag:
+            self.stop_confirmed = False
             self._verify_hold_unlocked(self.held_degrees)
+            self.stop_confirmed = True
+            return
+        if self.slow_stop_acknowledged is False:
+            # The stop may have executed before the reply was lost. Query
+            # the planner on the recovered link instead of repeating it.
+            reply = self.link.rpc({"command": "get_arm_current_trajectory"}, timeout_s=1.0)
+            if (not isinstance(reply, dict) or reply.get("state") != "arm_current_trajectory"
+                    or reply.get("type") != "none" or reply.get("arm_err") or reply.get("sys_err")):
+                raise RuntimeError(f"slow-stop ACK missing; idle trajectory unconfirmed: {reply}")
+            raw = reply.get("data")
+            if not isinstance(raw, list) or len(raw) != 6 or not all(type(v) is int and abs(v) <= 360000 for v in raw):
+                raise RuntimeError("idle trajectory reply missing valid controller joints")
+            target = np.asarray(raw, dtype=np.float64) / 1000.0
+            if not joints_inside_limits(np.deg2rad(target)):
+                raise RuntimeError("idle trajectory joints exceed controller limits")
+            self._stop_drag_unlocked(required=True)
+            measured = self._verify_hold_unlocked(target)
+            self.drag = False
+            self.held_degrees = measured
+            self.slow_stop_acknowledged = None
+            self.stop_confirmed = True
             return
         if not self._confirm_slow_stop_unlocked():
             raise RuntimeError("controller stop unconfirmed")
@@ -232,7 +266,7 @@ class RobotCore:
             self.closing = True
             self.waiting_reset = False
             if not (self.episode_closed and self.stop_confirmed and not self.drag):
-                self._fault_unlocked("robot closed", hold_position=self.fault is None)
+                self._fault_unlocked("robot closed", hold_position=self.fault is None and self.slow_stop_acknowledged is None)
         if self.cameras:
             for camera in self.cameras.values():
                 camera.close()
@@ -636,6 +670,8 @@ class RobotCore:
         self.clutch = False
         self.replan_hold = False
         # A device or link fault is not a task failure. Leave latch unset.
+        if self.home_hold_pending:
+            return  # No episode or motion since the successful guarded home.
         if self.drag:
             self._leave_drag_unlocked()
         if hold_position and self._hold_current_pose_unlocked():
@@ -660,7 +696,7 @@ class RobotCore:
             raise RuntimeError("hold feedback was stale")
         return degrees
 
-    def _verify_hold_unlocked(self, target=None):
+    def _verify_hold_unlocked(self, target=None, *, tolerance=0.05):
         # Same settling window as RM65_PICO_Linux/scripts/latest_bridge.py.
         samples = deque(maxlen=4)
         deadline = time.monotonic() + 3.0
@@ -669,11 +705,11 @@ class RobotCore:
             now = time.monotonic()
             if now >= deadline:
                 break
-            if target is None or np.max(np.abs(measured - target)) <= 0.05:
+            if target is None or np.max(np.abs(measured - target)) <= tolerance:
                 samples.append((now, measured.copy()))
                 if len(samples) >= 3 and now - samples[0][0] >= 0.09:
                     if np.max(np.ptp([q for _, q in samples], axis=0)) <= 0.01:
-                        return
+                        return measured.copy()
             else:
                 samples.clear()
             time.sleep(0.05)
@@ -707,6 +743,7 @@ class RobotCore:
             print(f"[agx] measured-pose hold unconfirmed: {exc}", flush=True)
             return False
         self.held_degrees = target.copy()
+        self.slow_stop_acknowledged = None
         self.stop_confirmed = True
         print("[agx] measured-pose hold confirmed by joint feedback", flush=True)
         return True
@@ -719,27 +756,40 @@ class RobotCore:
         if self.dry:
             self.stop_confirmed = True
             return True
-        if self.link is None:
+        if self.link is None or self.slow_stop_acknowledged is False:
             return False
+        if self.slow_stop_acknowledged is None:
+            self.slow_stop_acknowledged = False
+            try:
+                self._send_slow_stop_unlocked()
+            except Exception as exc:
+                print(f"[agx] slow-stop ACK unconfirmed; no resend; policy disabled: {exc}", flush=True)
+                return False
+            self.slow_stop_acknowledged = True
         try:
-            command = "set_arm_slow_stop"
-            deadline = time.monotonic() + 1.0
-            reply = self.link.rpc({"command": command}, timeout_s=1.0)
-            while isinstance(reply, dict) and reply.get("command") != command:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("missing slow-stop acknowledgement")
-                reply = self.link.recv_json(timeout_s=remaining)
-            if (not isinstance(reply, dict) or reply.get("arm_slow_stop") is not True
-                    or reply.get("status") in (False, "false", "error")
-                    or reply.get("arm_err") or reply.get("sys_err")):
-                raise RuntimeError(f"controller rejected slow stop: {reply}")
-            self._verify_hold_unlocked()
+            measured = self._verify_hold_unlocked()
         except Exception as exc:
-            print(f"[agx] slow stop unconfirmed; policy disabled: {exc}", flush=True)
+            print(f"[agx] slow-stop ACK received; joint feedback unconfirmed: {exc}", flush=True)
             return False
+        self.slow_stop_acknowledged = None
+        if not self.drag:
+            self.held_degrees = measured
         self.stop_confirmed = True
         return True
+
+    def _send_slow_stop_unlocked(self):
+        command = "set_arm_slow_stop"
+        deadline = time.monotonic() + 1.0
+        reply = self.link.rpc({"command": command}, timeout_s=1.0)
+        while isinstance(reply, dict) and reply.get("command") != command:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("missing slow-stop acknowledgement")
+            reply = self.link.recv_json(timeout_s=remaining)
+        if (not isinstance(reply, dict) or reply.get("arm_slow_stop") is not True
+                or reply.get("status") in (False, "false", "error")
+                or reply.get("arm_err") or reply.get("sys_err")):
+            raise RuntimeError(f"controller rejected slow stop: {reply}")
 
     def _motion_enabled_unlocked(self):
         return bool(

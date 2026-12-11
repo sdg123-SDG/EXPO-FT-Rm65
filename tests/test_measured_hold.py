@@ -120,15 +120,38 @@ class MeasuredHold(unittest.TestCase):
         for reply in (dict(ack, arm_slow_stop=False), dict(ack, arm_err=1),
                       {"command": "set_arm_slow_stop"}, {"arm_stop": True}):
             with self.subTest(reply=reply):
+                self.arm.slow_stop_acknowledged = None  # independent fault
                 self.arm.link.rpc.return_value = reply
                 self.arm.link.recv_json.side_effect = TimeoutError("no matching ACK")
                 self.assertFalse(self.arm._confirm_slow_stop_unlocked())
                 self.assertFalse(self.arm.stop_confirmed)
+        self.arm.slow_stop_acknowledged = None
         self.arm.link.rpc.return_value = ack
         self.arm._measured_deg_unlocked.side_effect = ConnectionError("no joint feedback")
         self.assertFalse(self.arm._confirm_slow_stop_unlocked())
         self.assertFalse(self.arm.stop_confirmed)
         self.assertFalse(self.arm._motion_enabled_unlocked())
+        count = len(self.commands())
+        self.arm._measured_deg_unlocked.side_effect = lambda: self.joints.copy()
+        self.assertTrue(self.arm._confirm_slow_stop_unlocked())
+        self.assertEqual(len(self.commands()), count)
+
+    def test_no_repeated_slow_stop_on_ambiguous_timeout(self):
+        link = self.arm.link
+        link.rpc.side_effect = TimeoutError("no reply")
+        self.arm.revoke("lost rollout in motion")
+        self.arm._disconnect_unlocked()
+        restored = Mock()
+        restored.rpc.return_value = {"state": "arm_current_trajectory", "type": "movej"}
+        with patch.object(self.arm, "_connect_controller", return_value=restored):
+            for _ in range(3):
+                with self.assertRaisesRegex(RuntimeError, "idle trajectory unconfirmed"):
+                    self.arm._prepare_controller_unlocked()
+            self.arm.close()
+        self.assertEqual([c.args[0] for c in restored.rpc.call_args_list],
+                         [{"command": "get_arm_current_trajectory"}] * 3)
+        self.assertEqual([c.args[0] for c in link.rpc.call_args_list], [{"command": "set_arm_slow_stop"}])
+        self.assertFalse(self.arm.stop_confirmed or self.arm.clutch)
 
     def test_fast_stop_cannot_reach_the_sdk_socket(self):
         try:

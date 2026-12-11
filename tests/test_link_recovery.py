@@ -45,6 +45,9 @@ class MemoryArm(RobotCore):
                 return {"command": "movej", "receive_state": True}
             if msg["command"] == "set_arm_slow_stop":
                 return {"arm_slow_stop": True, "command": msg["command"]}
+            if msg["command"] == "get_arm_current_trajectory":
+                return {"state": "arm_current_trajectory", "type": "none",
+                        "data": np.rint(self._q_deg * 1000).astype(int).tolist()}
             if msg["command"] in {"start_drag_teach", "stop_drag_teach"}:
                 return {"drag_teach": True, "command": msg["command"]}
             raise AssertionError(f"unexpected controller command {msg!r}")

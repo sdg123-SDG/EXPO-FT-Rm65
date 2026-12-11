@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 PICO = Path("/home/agx/RM65_PICO_Linux")
 TRIAL = PICO / "experiments/vr_teleop_rm65_pico_sim"
 TARGET_CONTROLLER_DEG = [-6.424, -29.915, -31.696, 0.828, -96.681, -4.909]
+HOME_TOLERANCE_DEG = 0.3
 
 
 def load_bridge():
@@ -68,7 +69,7 @@ def return_to_insert(address):
         # Independent cross-check in the controller frame from the verified
         # Insert return trace, including the three sign-flipped joints.
         actual = np.rad2deg(bridge.initial_sim_q_rad)
-        if actual.shape != (6,) or not np.allclose(actual, TARGET_CONTROLLER_DEG, rtol=0, atol=.3):
+        if actual.shape != (6,) or not np.allclose(actual, TARGET_CONTROLLER_DEG, rtol=0, atol=HOME_TOLERANCE_DEG):
             raise RuntimeError(f"Insert startup joint feedback outside tolerance: {actual}")
     finally:
         bridge.close()
