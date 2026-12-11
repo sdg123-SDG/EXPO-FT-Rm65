@@ -33,9 +33,11 @@ def ssh_session(role, options, destination, command, events):
             "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=10",
             "-o", "ServerAliveCountMax=3", "-o", "EscapeChar=none",
             *options, destination, command]
+    # Windows OpenSSH with -tt changes the mode of an attached local console,
+    # even with stdin/stdout pipes. Only the operator process may own its console.
     process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, bufsize=0,
-                               creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     def read_output():
         try:
@@ -58,6 +60,7 @@ def read_key():
 
 
 def launch(check, resume, warmup_from=()):
+    global console_keys
     if not check and (os.name != "nt" or not sys.stdin.isatty()):
         raise RuntimeError("Open start-insert.cmd in an interactive Windows console.")
     arm_port, pc_port, learner_port = (19112, 19113, 19120) if check else (18112, 18113, 18120)
@@ -101,13 +104,19 @@ def launch(check, resume, warmup_from=()):
                 sessions["agx"] = start_agx(reattach=True)
                 reconnect_at = None
             key = None if check else read_key()
-            if key == "q":
+            if key in ("q", "\x03"):
+                print("[pc] Stopping the Insert session.", flush=True)
                 return
-            if key and key in "rgtacsf[]" and operator_ready:
-                try:
-                    sessions["agx"].stdin.write(key.encode("ascii"))
-                except OSError:
-                    operator_ready = False  # EOF below handles the lost SSH session.
+            if key and key in "rgtacsf[]":
+                if operator_ready:
+                    try:
+                        sessions["agx"].stdin.write(key.encode("ascii"))
+                        print(f"[pc] {key!r} sent to AGX SSH; awaiting AGX output.", flush=True)
+                    except OSError as exc:
+                        operator_ready = False  # EOF below handles the lost SSH session.
+                        print(f"[pc] {key!r} could not be sent: {exc}", flush=True)
+                else:
+                    print(f"[pc] {key!r} ignored: AGX operator input is not ready.", flush=True)
             try:
                 role, line = events.get(timeout=0.05)
             except queue.Empty:
@@ -149,7 +158,13 @@ def launch(check, resume, warmup_from=()):
                 return
             elif check and role == "learner" and line == "INSERT_CHECK_LABEL":
                 sessions["agx"].stdin.write(b"s")
+    except KeyboardInterrupt:
+        print("[pc] Ctrl+C received; stopping the Insert session.", flush=True)
+        raise
     finally:
+        if console_keys is not None:
+            console_keys.close()
+            console_keys = None
         arm = sessions.get("agx")
         if arm_ready and arm.poll() is None:
             try:

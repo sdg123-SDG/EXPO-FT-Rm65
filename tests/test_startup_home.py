@@ -1,7 +1,10 @@
 """Offline startup and reconnect regression, including the AGX field bridge."""
 import json
+import os
 from pathlib import Path
+import queue
 import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +19,13 @@ from scripts import start_insert as launcher
 
 
 class StartupRouting(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows operator console")
+    def test_ssh_cannot_attach_to_operator_keyboard(self):
+        with patch.object(launcher.subprocess, "Popen") as popen:
+            popen.return_value.stdout = ()
+            launcher.ssh_session("agx", [], "unused", "unused", queue.Queue())
+        self.assertEqual(popen.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
     def start(self, dry=False, reattach=False, exit_code=0):
         with patch("agx_robot._Camera"), patch.dict(sys.modules, {"real.json_link": Mock()}), \
                 patch("agx_robot.subprocess.Popen") as popen:

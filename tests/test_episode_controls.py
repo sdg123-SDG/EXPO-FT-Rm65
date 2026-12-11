@@ -60,6 +60,20 @@ class EpisodeControls(unittest.TestCase):
         record.event.focused = False
         self.assertEqual(keys._edge(record), "]")
 
+    def test_raw_ctrl_c_never_becomes_a_gripper_command(self):
+        keys = ConsoleKeys.__new__(ConsoleKeys)
+        keys.pressed = set()
+        record = _InputRecord()
+        record.type = 1
+        record.event.key.down = True
+        record.event.key.virtual_key = ord("C")
+        for character, modifiers in [("\x03", 0), ("c", 4), ("C", 8)]:
+            with self.subTest(character=character, modifiers=modifiers):
+                record.event.key.character = character
+                record.event.key.modifiers = modifiers
+                self.assertEqual(keys._edge(record), "\x03")
+                self.assertFalse(keys.pressed)
+
     def test_second_pause_during_sensor_read_then_label(self):
         for key in ("f", "s"):
             with self.subTest(key=key):

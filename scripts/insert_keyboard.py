@@ -3,6 +3,13 @@ import ctypes as ct
 from ctypes import wintypes as wt
 
 
+ENABLE_PROCESSED_INPUT = 0x0001
+ENABLE_QUICK_EDIT_MODE = 0x0040
+ENABLE_EXTENDED_FLAGS = 0x0080
+ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
+CTRL_PRESSED = 0x0004 | 0x0008
+
+
 class _KeyEvent(ct.Structure):
     _fields_ = [("down", wt.BOOL), ("repeat", wt.WORD), ("virtual_key", wt.WORD),
                 ("scan_code", wt.WORD), ("character", wt.WCHAR), ("modifiers", wt.DWORD)]
@@ -30,6 +37,23 @@ class ConsoleKeys:
         self.key_state.argtypes = (ct.c_int,)
         self.key_state.restype = ct.c_short
         self.pressed = set()
+        get_mode = kernel.GetConsoleMode
+        get_mode.argtypes = (wt.HANDLE, ct.POINTER(wt.DWORD))
+        self.set_mode = kernel.SetConsoleMode
+        self.set_mode.argtypes = (wt.HANDLE, wt.DWORD)
+        mode = wt.DWORD()
+        if not get_mode(self.handle, ct.byref(mode)):
+            raise ct.WinError(ct.get_last_error())
+        self.original_mode = mode.value
+        # Quick Edit can suspend the foreground program during text selection.
+        # Read native key edges, with the console's normal Ctrl+C handling.
+        active = ((mode.value | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS)
+                  & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_VIRTUAL_TERMINAL_INPUT))
+        if not self.set_mode(self.handle, active):
+            raise ct.WinError(ct.get_last_error())
+
+    def close(self):
+        self.set_mode(self.handle, self.original_mode)
 
     def _edge(self, record):
         if record.type == 0x10 and not record.event.focused:  # FOCUS_EVENT
@@ -44,6 +68,8 @@ class ConsoleKeys:
             held = vk in self.pressed
             self.pressed.discard(vk)
             return "]" if vk == ord("O") and held else None
+        if event.character == "\x03" or (vk == ord("C") and event.modifiers & CTRL_PRESSED):
+            return "\x03"
         key = event.character.lower()
         if key not in "rgtaocsfq" or vk in self.pressed:
             return None
