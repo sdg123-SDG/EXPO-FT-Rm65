@@ -113,18 +113,20 @@ def launch(check, resume, warmup_from=()):
             elif key == "\x03" or (key == "q" and not arm_ready):
                 print("[pc] Stopping the Insert session.", flush=True)
                 return
-            if not quitting and key and key in "rgtacsf[]":
+            if not quitting and key and key in "rgtacsfO":
                 if operator_ready:
                     try:
                         sessions["agx"].stdin.write(key.encode("ascii"))
-                        print(f"[pc] {key!r} sent to AGX SSH; awaiting AGX output.", flush=True)
+                        if key != "O":
+                            print(f"[pc] {key!r} sent to AGX SSH; awaiting AGX output.", flush=True)
                     except OSError as exc:
                         operator_ready = False  # EOF below handles the lost SSH session.
                         print(f"[pc] {key!r} could not be sent: {exc}", flush=True)
                 else:
                     print(f"[pc] {key!r} ignored: AGX operator input is not ready.", flush=True)
             try:
-                role, line = events.get(timeout=0.05)
+                # Drain pending operator keys without waiting for SSH output.
+                role, line = events.get(timeout=0 if key else 0.01)
             except queue.Empty:
                 continue
             if line is None:

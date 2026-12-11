@@ -1,4 +1,4 @@
-"""Windows console key edges for momentary gripper control."""
+"""Operator key presses from the Windows console."""
 import ctypes as ct
 from ctypes import wintypes as wt
 
@@ -37,6 +37,7 @@ class ConsoleKeys:
         self.key_state.argtypes = (ct.c_int,)
         self.key_state.restype = ct.c_short
         self.pressed = set()
+        self.toggle_keys_down = set()
         get_mode = kernel.GetConsoleMode
         get_mode.argtypes = (wt.HANDLE, ct.POINTER(wt.DWORD))
         self.set_mode = kernel.SetConsoleMode
@@ -57,24 +58,28 @@ class ConsoleKeys:
 
     def _edge(self, record):
         if record.type == 0x10 and not record.event.focused:  # FOCUS_EVENT
-            held = ord("O") in self.pressed
             self.pressed.clear()
-            return "]" if held else None
+            return None
         if record.type != 1:  # KEY_EVENT
             return None
         event = record.event.key
         vk = event.virtual_key
         if not event.down:
-            held = vk in self.pressed
             self.pressed.discard(vk)
-            return "]" if vk == ord("O") and held else None
+            return None
         if event.character == "\x03" or (vk == ord("C") and event.modifiers & CTRL_PRESSED):
             return "\x03"
         key = event.character.lower()
+        if key in ("o", "g"):
+            physical_key = ord(key.upper())
+            if physical_key in self.toggle_keys_down:
+                return None
+            self.toggle_keys_down.add(physical_key)
+            return "O" if key == "o" else "g"
         if key not in "rgtaocsfq" or vk in self.pressed:
             return None
         self.pressed.add(vk)
-        return "[" if key == "o" else key
+        return key
 
     def next_key(self):
         count = wt.DWORD()
@@ -82,11 +87,11 @@ class ConsoleKeys:
             if not self.count(self.handle, ct.byref(count)):
                 raise ct.WinError(ct.get_last_error())
             if not count.value:
-                # Recover a release lost when focus changes. Only a console
-                # key-down event can initiate a close.
-                if ord("O") in self.pressed and not self.key_state(ord("O")) & 0x8000:
-                    self.pressed.remove(ord("O"))
-                    return "]"
+                # An embedded terminal can emit alternating down/up records
+                # throughout one physical press. Drain them before rearming.
+                for vk in tuple(self.toggle_keys_down):
+                    if not self.key_state(vk) & 0x8000:
+                        self.toggle_keys_down.discard(vk)
                 return None
             record = _InputRecord()
             if not self.read(self.handle, ct.byref(record), 1, ct.byref(count)):

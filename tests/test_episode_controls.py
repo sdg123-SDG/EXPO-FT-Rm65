@@ -1,5 +1,8 @@
 """Offline operator controls, including a sensor read interrupted by a pause."""
 from pathlib import Path
+from collections import deque
+import ctypes
+from ctypes import wintypes
 import sys
 import threading
 import unittest
@@ -13,7 +16,7 @@ from scripts.insert_keyboard import ConsoleKeys, _InputRecord
 
 
 class EpisodeControls(unittest.TestCase):
-    def test_momentary_teach_gripper_commands_and_action_labels(self):
+    def test_tap_gripper_latches_action_until_the_next_tap(self):
         arm = RobotCore(dry=False)
         arm.link = Mock()
         arm.link.rpc.side_effect = [
@@ -22,43 +25,61 @@ class EpisodeControls(unittest.TestCase):
             {"command": "stop_drag_teach", "drag_teach": True},
         ]
         arm.gripper_confirmed = True
-        arm.on_key("[")  # no momentary control outside teach
+        arm.on_key("O")
         arm.link.send_only.assert_not_called()
         arm.on_key("t")
         self.assertTrue(arm.drag)
         arm.link.send_only.assert_not_called()
         with patch.object(arm, "_measured_deg_unlocked", return_value=arm._q_deg):
-            arm.on_key("[")
-            arm.on_key("[")
-            action, kind = arm.step(None, "hold", arm.motion_epoch)
-            self.assertEqual((action[6], kind), (1.0, "human"))
-            arm.on_key("]")
-            arm.on_key("]")
-            action, kind = arm.step(None, "hold", arm.motion_epoch)
-            self.assertEqual((action[6], kind), (-1.0, "human"))
-        arm.on_key("t")
-        arm.on_key("]")
+            for expected in (1., -1.):
+                arm.on_key("O")
+                for _ in range(3):
+                    action, kind = arm.step(None, "hold", arm.motion_epoch)
+                    self.assertEqual((action[6], kind), (expected, "human"))
+        arm.on_key("g")
+        arm.on_key("O")
         self.assertEqual([c.args[0]["position"] for c in arm.link.send_only.call_args_list], [1, 1000])
         self.assertEqual([intent for _, intent in arm.gripper_history], [1.0, -1.0])
 
-    def test_windows_key_down_repeat_up_and_focus(self):
+    def test_windows_synthetic_key_repeats_do_not_toggle_or_delay_g(self):
         keys = ConsoleKeys.__new__(ConsoleKeys)
         keys.pressed = set()
-        record = _InputRecord()
-        record.type = 1
-        record.event.key.virtual_key = ord("O")
-        record.event.key.character = "o"
-        record.event.key.down = True
-        self.assertEqual(keys._edge(record), "[")
-        self.assertIsNone(keys._edge(record))
-        record.event.key.down = False
-        self.assertEqual(keys._edge(record), "]")
-        self.assertIsNone(keys._edge(record))
-        record.event.key.down = True
-        self.assertEqual(keys._edge(record), "[")
-        record.type = 0x10
-        record.event.focused = False
-        self.assertEqual(keys._edge(record), "]")
+        keys.toggle_keys_down = set()
+        keys.handle = None
+        held = set()
+        keys.key_state = lambda vk: 0x8000 if vk in held else 0
+        pending = deque()
+        def count(_, out):
+            ctypes.cast(out, ctypes.POINTER(wintypes.DWORD))[0] = len(pending)
+            return True
+        def read(_, out, n, count_out):
+            ctypes.memmove(out, ctypes.byref(pending.popleft()), ctypes.sizeof(_InputRecord))
+            ctypes.cast(count_out, ctypes.POINTER(wintypes.DWORD))[0] = 1
+            return True
+        keys.count, keys.read = count, read
+        def pair(ch):
+            for down in (True, False):
+                record = _InputRecord()
+                record.type = 1
+                record.event.key.virtual_key = ord(ch.upper())
+                record.event.key.character = ch
+                record.event.key.down = down
+                pending.append(record)
+
+        held.add(ord("O"))
+        pair("o")
+        self.assertEqual(keys.next_key(), "O")
+        self.assertIsNone(keys.next_key())
+        for _ in range(160):
+            pair("o")
+        pair("g")
+        self.assertEqual(keys.next_key(), "g")
+        self.assertIsNone(keys.next_key())
+        held.clear()
+        self.assertIsNone(keys.next_key())  # releasing O sends nothing
+        pair("o")
+        self.assertEqual(keys.next_key(), "O")
+        self.assertIsNone(keys.next_key())
 
     def test_raw_ctrl_c_never_becomes_a_gripper_command(self):
         keys = ConsoleKeys.__new__(ConsoleKeys)

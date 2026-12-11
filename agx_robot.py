@@ -142,7 +142,7 @@ class RobotCore:
         self.controller_addr = None
         self.next_probe = 0.0
         self.drag = False
-        self.teach_grip_pressed = False
+        self.teach_next_grip = 1.0
         self.replan_hold = False
         self.waiting_reset = False
         self.ready = False
@@ -251,6 +251,16 @@ class RobotCore:
                 self.link = None
 
     def on_key(self, key):
+        if key == "O":  # Windows operator's teach-only gripper toggle.
+            with self.command_lock:
+                if self.drag:
+                    intent = self.teach_next_grip
+                    if self._set_manual_gripper_unlocked(intent):
+                        self.teach_next_grip = -intent
+                        print(f"[agx] teach gripper command {intent:+.0f}", flush=True)
+                    else:
+                        self._fault_unlocked("teach gripper command was not sent")
+            return
         key = key.strip().lower()[:1]
         if key == "t":
             self._toggle_drag()
@@ -259,15 +269,6 @@ class RobotCore:
             with self.command_lock:
                 self.scene_adjusted = True
             print("[agx] scene marked adjusted", flush=True)
-            return
-        if key in {"[", "]"}:
-            with self.command_lock:
-                if self.drag and (key == "[" or self.teach_grip_pressed):
-                    closed = key == "["
-                    if self._set_manual_gripper_unlocked(1.0 if closed else -1.0):
-                        self.teach_grip_pressed = closed
-                    else:
-                        self._fault_unlocked("teach gripper command was not sent")
             return
         if key in {"o", "c"}:
             with self.command_lock:
@@ -877,7 +878,7 @@ class RobotCore:
                     print(f"[agx] {self.fault}", flush=True)
                     return
                 self._start_drag_unlocked()
-                self.teach_grip_pressed = False
+                self.teach_next_grip = 1.0
                 self.paused = False  # Policy stays off; the learner records hand-guided actions.
                 self.drag = True
                 self.clutch = False
