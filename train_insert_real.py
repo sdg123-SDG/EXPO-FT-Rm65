@@ -37,7 +37,7 @@ import openpi.training.sharding as openpi_sharding
 
 import warnings
 
-from experience_classes import commit_episode, hold_splits_segment
+from experience_classes import commit_episode, hold_splits_segment, save_labeled_replay
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 FLAGS = flags.FLAGS
@@ -447,6 +447,8 @@ def main(_):
     logging.info(f"Created training environment {env.env_id}")
 
     episode_log = EpisodeState()
+    if is_insert:
+        episode_log.reset()
     training_log = TrainingStats(
         ep_count=(replay_buffer.count_episodes_chronological()
                   - sum(bool(row["dones"]) for row in dataset)
@@ -712,6 +714,13 @@ def main(_):
             transitions_since_update += 1
 
         can_update = not device_fault and training_log.ep_count >= FLAGS.warmup_episodes and i >= FLAGS.batch_size
+        if done:
+            commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
+                           success=success, device_fault=device_fault)
+            if is_insert and FLAGS.checkpoint_buffer and not device_fault:
+                save_labeled_replay(sink, training_log.ep_count, episode_log, success)
+            pending_reset = reset_executor.submit(env.reset)
+
         if FLAGS.update_type == "step" and can_update:
             if FLAGS.num_updates > 0:
                 run_agent_updates(FLAGS.num_updates, step_metrics)
@@ -721,10 +730,6 @@ def main(_):
         log_timing = not done and not first_step_of_episode
         first_step_of_episode = done  # next iteration starts a new episode if this one ended
         if done:
-            # Reset starts now; the updates below run while the robot homes.
-            pending_reset = reset_executor.submit(env.reset)
-            commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
-                           success=success, device_fault=device_fault)
             if device_fault:
                 transitions_since_update = transitions_at_episode_start
                 logging.warning("Hardware abort at env step %d; discarded episode", i)

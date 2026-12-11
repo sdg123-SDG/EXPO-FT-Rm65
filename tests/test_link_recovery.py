@@ -15,7 +15,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agx_robot
 from agx_robot import RobotCore
-from experience_classes import commit_episode
+from experience_classes import commit_episode, save_labeled_replay
 from insert_rollout import ArmClient, serve
 from train_insert_real import InsertClient
 from expo_ft.utils.log_utils import EpisodeState, TrainingStats
@@ -65,6 +65,69 @@ class MemoryArm(RobotCore):
 
 
 class Recovery(unittest.TestCase):
+    def test_graceful_quit_after_two_corrections_waits_for_persisted_label(self):
+        import os
+        import tty
+        robot = RobotCore(dry=True)
+        robot.reset()
+        stats, episode, processor = TrainingStats(ep_count=10), EpisodeState(ep_len=0), Mock()
+        lock = threading.Lock()
+        with tempfile.TemporaryDirectory() as directory:
+            sink = EpisodeSink(processor, lock, None, directory, None, save_buffer=True,
+                               checkpoint_model=False, checkpoint_interval=0, start_step=0)
+            def step(mode):
+                header, _ = robot.observe()
+                action, kind = robot.step(TARGET, mode, header["motion_epoch"])
+                if kind != "hold":
+                    sink.label_last(0., 1., False)
+                    sink.record_transition(episode.ep_len, dict(actions=action, is_hil=kind == "human"))
+                    episode.record_step({}, 0, kind, action, 0)
+                return kind
+
+            self.assertEqual(step("policy"), "policy")
+            for _ in range(2):
+                robot.on_key("g")
+                self.assertEqual(step("policy"), "hold")
+                robot.on_key("t")
+                self.assertEqual(step("hold"), "human")
+                robot.on_key("g")
+                self.assertEqual(step("hold"), "hold")
+                self.assertEqual(step("policy"), "policy")
+
+            master, slave = os.openpty()
+            with os.fdopen(master, "wb", buffering=0) as keys, os.fdopen(slave, "r") as keyboard, \
+                    patch.object(agx_robot.sys, "stdin", keyboard), \
+                    patch.object(agx_robot.os, "_exit", side_effect=SystemExit):
+                listening, quitting = threading.Event(), threading.Event()
+                set_mode = tty.setcbreak
+                def ready(fd):
+                    set_mode(fd)
+                    listening.set()
+                wait_for_reset = robot.labeled_episode_reset.wait
+                def wait():
+                    quitting.set()
+                    return wait_for_reset(5)
+                with patch.object(tty, "setcbreak", side_effect=ready), \
+                        patch.object(robot.labeled_episode_reset, "wait", side_effect=wait):
+                    reader = threading.Thread(target=agx_robot._keyboard, args=(robot,), daemon=True)
+                    reader.start()
+                    self.assertTrue(listening.wait(2))
+                    keys.write(b"sq")
+                    self.assertTrue(quitting.wait(2))
+                    self.assertEqual(robot.latch, "s")
+                    sink.label_last(1., 0., True)
+                    commit_episode(sink, processor, lock, stats, episode, {}, success=True, device_fault=False)
+                    save_labeled_replay(sink, stats.ep_count, episode, True)
+                    files = sorted(Path(directory, "buffers").glob("*.pkl"))
+                    rows = [pickle.loads(path.read_bytes()) for path in files]
+                    self.assertEqual([row["is_hil"] for row in rows], [False, True, False, True, False])
+                    self.assertEqual([row["dones"] for row in rows], [False]*4 + [True])
+                    self.assertEqual(rows[-1]["rewards"], 1.)
+                    self.assertTrue(reader.is_alive())
+                    robot.reset()
+                    reader.join(2)
+                    self.assertFalse(reader.is_alive())
+
     def test_failure_pause_and_transport(self):
         # The server CPU test has no AGX hardware SDK.
         codec = Mock(encode_joint_deg=lambda q: [round(float(v) * 1000) for v in q])
@@ -161,6 +224,12 @@ class Recovery(unittest.TestCase):
             self.assertFalse(client.paused or client.motion_enabled or client.get_info_for_step(env)[0])
             correction, kind = client.step(env, [], mode="hold")
             self.assertEqual(kind, "human")
+            robot.on_key("g")
+            client.get_observation(env)
+            self.assertFalse(client.paused or client.motion_enabled)
+            self.assertEqual(client.step(env, [], mode="hold")[1], "hold")
+            client.get_observation(env)
+            self.assertEqual(client.step(env, TARGET)[1], "policy")
             robot.on_key("g")
             client.get_observation(env)
             self.assertTrue(client.paused)

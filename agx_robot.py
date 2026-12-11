@@ -147,6 +147,7 @@ class RobotCore:
         self.waiting_reset = False
         self.ready = False
         self.latch = None
+        self.labeled_episode_reset = threading.Event()
         self.episode_closed = False
         self.fault = None
         self.gripper = -1.0
@@ -285,7 +286,9 @@ class RobotCore:
                     return
                 print("[agx] scene accepted; policy stays disabled until the learner finishes", flush=True)
             elif key == "g" and not self.episode_closed and (self.learner_released or self.scene_ready):
-                if not self.paused:
+                if self.drag and not self.paused and self.stop_confirmed and self.fault is None:
+                    self._finish_drag_unlocked()
+                elif not self.paused:
                     self._pause_unlocked()
                 elif self.paused and self.stop_confirmed and self.fault is None:
                     try:
@@ -341,6 +344,7 @@ class RobotCore:
             if self.outcome_marker is not None and self.latch in {"f", "s"}:
                 self.outcome_marker.with_suffix("." + self.latch).unlink(missing_ok=True)
             self.latch = None
+            self.labeled_episode_reset.set()
             self.observation_issue = None
             self.fault = None
             self.episode_closed = True
@@ -604,6 +608,7 @@ class RobotCore:
 
     def _end_episode_unlocked(self, key):
         self.motion_epoch += 1
+        self.labeled_episode_reset.clear()
         self.paused = False
         self.latch = key
         self.episode_closed = True
@@ -862,9 +867,8 @@ class RobotCore:
             if not self.stop_confirmed:
                 print("[agx] t 未生效：控制器尚未确认保持。", flush=True)
                 return
-            starting = not self.drag
-            self.motion_epoch += 1
-            if starting:
+            if not self.drag:
+                self.motion_epoch += 1
                 if not self._request_controller_stop_unlocked():
                     self._fault_unlocked("stop before drag-teach was not confirmed")
                     print(f"[agx] {self.fault}", flush=True)
@@ -877,11 +881,14 @@ class RobotCore:
                 self.replan_hold = False
                 print("[agx] drag teach ON: move the arm by hand", flush=True)
                 return
-            self._stop_drag_unlocked(required=True)
-            self.drag = False
-            self.clutch = False
-            self.replan_hold = True
-            print("[agx] drag teach OFF, holding until a new policy chunk", flush=True)
+            self._finish_drag_unlocked()
+
+    def _finish_drag_unlocked(self):
+        self.motion_epoch += 1
+        self._stop_drag_unlocked(required=True)
+        self.drag = self.paused = self.clutch = False
+        self.replan_hold = True
+        print("[agx] drag teach OFF, holding until a new policy chunk", flush=True)
 
     def _start_drag_unlocked(self):
         if self.dry:
@@ -892,7 +899,11 @@ class RobotCore:
             raise RuntimeError(f"start_drag_teach was not confirmed: {reply}")
 
     def _stop_drag_unlocked(self, required):
-        if self.dry or self.link is None:
+        if self.dry:
+            return
+        if self.link is None:
+            if required:
+                raise RuntimeError("cannot confirm drag exit without a controller connection")
             return
         try:
             reply = self.link.rpc({"command": "stop_drag_teach"}, timeout_s=3.0)
@@ -994,7 +1005,14 @@ def _keyboard(robot):
             if not data:
                 return
             for key in data.decode("ascii", errors="ignore"):
-                if key in {"q", "\x03"}:
+                if key in {"q", "!", "\x03"}:
+                    if key == "q":
+                        # The learner requests reset only after it has saved this label's replay.
+                        with robot.command_lock:
+                            pending = robot.latch is not None
+                        if pending:
+                            print("[agx] episode labeled; waiting for replay save before exit", flush=True)
+                            robot.labeled_episode_reset.wait()
                     print("[agx] quit", flush=True)
                     robot.close()
                     os._exit(0)

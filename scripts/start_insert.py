@@ -84,6 +84,7 @@ def launch(check, resume, warmup_from=()):
     prompted = set()
     arm_ready = False
     operator_ready = False
+    quitting = False
     reconnect_at = None
 
     def start_agx(*, reattach=False):
@@ -105,10 +106,14 @@ def launch(check, resume, warmup_from=()):
                 sessions["agx"] = start_agx(reattach=True)
                 reconnect_at = None
             key = None if check else read_key()
-            if key in ("q", "\x03"):
+            if key == "q" and arm_ready and not quitting:
+                sessions["agx"].stdin.write(b"q")
+                quitting = True
+                print("[pc] Exit requested. Waiting for AGX to finish the current label.", flush=True)
+            elif key == "\x03" or (key == "q" and not arm_ready):
                 print("[pc] Stopping the Insert session.", flush=True)
                 return
-            if key and key in "rgtacsf[]":
+            if not quitting and key and key in "rgtacsf[]":
                 if operator_ready:
                     try:
                         sessions["agx"].stdin.write(key.encode("ascii"))
@@ -124,9 +129,11 @@ def launch(check, resume, warmup_from=()):
                 continue
             if line is None:
                 status = sessions[role].wait(timeout=5)
+                if quitting and role == "agx" and status == 0:
+                    return
                 if role == "learner" and not check and status == 0:
                     return
-                if role == "agx" and not check and "rollout" in sessions:
+                if role == "agx" and not quitting and not check and "rollout" in sessions:
                     sessions.pop("agx").stdin.close()
                     prompted.discard("agx")
                     operator_ready = arm_ready = False
@@ -169,7 +176,7 @@ def launch(check, resume, warmup_from=()):
         arm = sessions.get("agx")
         if arm_ready and arm.poll() is None:
             try:
-                arm.stdin.write(b"q")
+                arm.stdin.write(b"!")  # forced cleanup after an interrupt or a failed session
                 arm.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass

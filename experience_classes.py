@@ -8,6 +8,8 @@ correction is human, whether or not that episode succeeded.
 """
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 CLASS_ORDER = ("expert", "failure", "success", "human")
@@ -26,6 +28,20 @@ def commit_episode(sink, processor, buffer_lock, stats, episode, metrics, *, suc
         with buffer_lock:
             processor.on_episode_done(success)
     stats.on_episode_done(episode, success, metrics)
+
+
+def save_labeled_replay(sink, number, episode, success):
+    """Complete the upstream per-step writes before allowing reset or shutdown."""
+    total = episode.policy_steps + episode.human_steps
+    if len(sink._disk_saves) != total or sink._transitions:
+        raise RuntimeError(f"Episode {number}: expected {total} labeled transitions queued for disk, "
+                           f"found {len(sink._disk_saves)} ready and {len(sink._transitions)} pending")
+    while sink._disk_saves:
+        sink._flush_disk_saves()
+        if sink._disk_saves:  # Upstream logs write errors and keeps the unsaved suffix.
+            time.sleep(1)
+    print(f"[replay] episode={number} result={'success' if success else 'failure'} "
+          f"saved_steps={total} policy={episode.policy_steps} human={episode.human_steps}", flush=True)
 
 
 def chronological_indices(size, capacity, insert_index):

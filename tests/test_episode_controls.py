@@ -135,22 +135,27 @@ class EpisodeControls(unittest.TestCase):
         self.assertTrue(terminal["done"])
         self.assertFalse(terminal["success"] or terminal["motion_enabled"])
 
-    def test_teach_from_pause_and_pause_from_teach(self):
+    def test_two_corrections_then_fresh_policy_in_the_same_episode(self):
         arm = RobotCore(dry=True)
         arm.reset()
-        arm.on_key("g")
-        stale_epoch = arm.motion_epoch
-        arm.on_key("t")
-        header = arm.observe()[0]
-        self.assertFalse(header["paused"] or header["motion_enabled"] or header["done"])
-        self.assertEqual(arm.step(None, "hold", stale_epoch)[1], "hold")
-        self.assertEqual(arm.step(None, "hold", header["motion_epoch"])[1], "human")
-        arm.on_key("g")
-        self.assertTrue(arm.paused and not arm.drag)
-        self.assertEqual(arm.step(None, "hold", header["motion_epoch"])[1], "hold")
-        arm.on_key("t")
+        target = [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, -1.0]
+        for _ in range(2):
+            arm.on_key("g")
+            paused = arm.observe()[0]
+            self.assertTrue(paused["paused"])
+            self.assertEqual(arm.step(target, "policy", paused["motion_epoch"])[1], "hold")
+            arm.on_key("t")
+            teach = arm.observe()[0]
+            self.assertEqual(arm.step(None, "hold", paused["motion_epoch"])[1], "hold")
+            self.assertEqual(arm.step(None, "hold", teach["motion_epoch"])[1], "human")
+            arm.on_key("g")
+            returned = arm.observe()[0]
+            self.assertFalse(returned["paused"] or returned["motion_enabled"] or returned["done"] or arm.drag)
+            self.assertEqual(arm.step(target, "policy", teach["motion_epoch"])[1], "hold")
+            self.assertEqual(arm.step(None, "hold", returned["motion_epoch"])[1], "hold")
+            self.assertTrue(arm.observe()[0]["motion_enabled"])
+            self.assertEqual(arm.step(target, "policy", arm.motion_epoch)[1], "policy")
         arm.on_key("s")
-        self.assertFalse(arm.drag)
         self.assertTrue(arm.observe()[0]["success"])
 
     def test_expiry_identifies_every_stream(self):
