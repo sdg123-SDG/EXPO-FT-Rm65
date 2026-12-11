@@ -1,0 +1,152 @@
+"""Launch Insert from the Windows operator console. Requires Python and OpenSSH."""
+import argparse
+import os
+import queue
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import threading
+
+
+SERVER = "sdg"
+AGX = "agx@10.201.44.254"
+AGX_ROOT = "/home/agx/insert-real-online"
+ROOT = "/root/disk/Residual-RL/Insert/real-online"
+EXPO = "/root/disk/Residual-RL/EXPO-FT-libero90-task1"
+PYTHON = EXPO + "/.venv/bin/python"
+AGX_PYTHON = "/home/agx/RM65_PICO_Linux/.venv/bin/python"
+TOKEN_REQUEST = "INSERT_SESSION_READ_TOKEN"
+
+
+def with_token(command):
+    # The remote terminal has disabled echo before we write the secret over SSH.
+    return (f"stty -echo && echo {TOKEN_REQUEST} && IFS= read -r INSERT_ARM_TOKEN"
+            f" && export INSERT_ARM_TOKEN && {command}")
+
+
+def ssh_session(role, options, destination, command, events):
+    args = ["ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3", "-o", "EscapeChar=none",
+            *options, destination, command]
+    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, bufsize=0,
+                               creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+
+    def read_output():
+        try:
+            for line in process.stdout:
+                events.put((role, line.decode("utf-8", errors="replace").rstrip("\r\n")))
+        finally:
+            events.put((role, None))
+
+    threading.Thread(target=read_output, daemon=True).start()
+    return process
+
+
+def read_key():
+    import msvcrt
+    if msvcrt.kbhit():
+        key = msvcrt.getwch()
+        if key in ("\x00", "\xe0"):
+            msvcrt.getwch()
+        else:
+            return key.lower()
+
+
+def launch(check, resume):
+    if not check and (os.name != "nt" or not sys.stdin.isatty()):
+        raise RuntimeError("Open start-insert.cmd in an interactive Windows console.")
+    arm_port, pc_port, learner_port = (19112, 19113, 19120) if check else (18112, 18113, 18120)
+    learner_cmd = ("exec " + PYTHON + f" -u tests/launcher_probe.py {learner_port}" if check
+                   else "exec bash scripts/train_online_insert.sh")
+    if resume:
+        learner_cmd += " --resume --run_name=" + shlex.quote(resume)
+    agx_cmd = (f"cd {AGX_ROOT} && export PYTHONPATH=/usr/lib/python3/dist-packages"
+               f'${{PYTHONPATH:+:$PYTHONPATH}} && exec {AGX_PYTHON} -u agx_robot.py'
+               f" --host 127.0.0.1 --port {arm_port}")
+    if check:
+        agx_cmd += " --dry-robot"
+    rollout_cmd = (f'cd {ROOT} && export PYTHONPATH="$PWD:{EXPO}/expo-ft${{PYTHONPATH:+:$PYTHONPATH}}"'
+                   f" && exec {PYTHON} -u insert_rollout.py --robot-port {arm_port} --learner-port {learner_port}")
+    token = secrets.token_hex(32).encode("ascii") + b"\n"
+    events = queue.Queue()
+    sessions = {}
+    prompted = set()
+    arm_ready = False
+    operator_ready = False
+    try:
+        print("Starting learner on sdg..." if not check else "Checking SSH and rollout with a simulated arm and learner...")
+        preflight = (f"if [ -n \"$(ss -Hltn 'sport = :{learner_port}')\" ]; then "
+                     f"echo 'Learner port {learner_port} already in use'; exit 1; fi")
+        sessions["learner"] = ssh_session("learner", ["-R", f"127.0.0.1:{arm_port}:127.0.0.1:{pc_port}"],
+                                          SERVER, f"{preflight}; cd {ROOT} && {learner_cmd}", events)
+        while True:
+            key = None if check else read_key()
+            if key == "q":
+                return
+            if key and key in "rgtaocsf" and operator_ready:
+                sessions["agx"].stdin.write(key.encode("ascii"))
+            try:
+                role, line = events.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if line is None:
+                status = sessions[role].wait(timeout=5)
+                if role == "learner" and not check and status == 0:
+                    return
+                raise RuntimeError(f"{role} SSH session ended (exit {status}).")
+            if role in {"agx", "rollout"} and line == TOKEN_REQUEST and role not in prompted:
+                sessions[role].stdin.write(token)
+                prompted.add(role)
+                continue
+            print(f"[{role}] {line}", flush=True)
+            if role == "learner" and "agx" not in sessions and (
+                f"EnvClient listening for rollout client on 127.0.0.1:{learner_port}" in line
+            ):
+                sessions["agx"] = ssh_session(
+                    "agx", ["-o", "HostKeyAlias=192.168.123.171",
+                            "-L", f"127.0.0.1:{pc_port}:127.0.0.1:{arm_port}"],
+                    AGX, with_token(agx_cmd), events)
+            elif role == "agx" and not arm_ready and line == f"[agx] listening on 127.0.0.1:{arm_port}":
+                arm_ready = True
+                sessions["rollout"] = ssh_session("rollout", [], SERVER, with_token(rollout_cmd), events)
+            elif role == "agx" and line.startswith("[agx] waiting for r |"):
+                operator_ready = True
+            elif check and role == "learner" and line == "INSERT_LAUNCH_CHECK_OK":
+                print("PASS: AGX -> PC -> server, both camera arrays, state, HOLD and operator label.")
+                return
+            elif check and role == "learner" and line == "INSERT_CHECK_LABEL":
+                sessions["agx"].stdin.write(b"s")
+    finally:
+        arm = sessions.get("agx")
+        if arm_ready and arm.poll() is None:
+            try:
+                arm.stdin.write(b"q")
+                arm.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        # Each remote command owns its SSH PTY; hangup closes its foreground job.
+        for child in reversed(list(sessions.values())):
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=10)
+            child.stdin.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="exercise the chain with a simulated arm and learner")
+    mode.add_argument("--resume", metavar="RUN", help="resume a saved server run")
+    args = parser.parse_args()
+    if args.resume and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.resume):
+        parser.error("expected a run directory name")
+    try:
+        launch(args.check, args.resume)
+    except KeyboardInterrupt:
+        print("Session stopped.")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

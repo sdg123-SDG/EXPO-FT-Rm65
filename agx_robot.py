@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import select
+import signal
 import socket
 import sys
 import threading
@@ -232,7 +233,7 @@ class RobotCore:
                     self.learner_released = True
                     self.clutch = True
             return self.observe()
-        print("[agx] 摆好零件后按 r。学习者更新结束后才允许策略运动。回合中 g 暂停，t 拖动示教，a 标记场景被挪动，s 成功，f 失败，o 张开，c 闭合。", flush=True)
+        print("[agx] waiting for r | 摆好零件后按 r。学习者更新结束后才允许策略运动。回合中 g 暂停，t 拖动示教，a 标记场景被挪动，s 成功，f 失败，o 张开，c 闭合。", flush=True)
         while True:
             with self.command_lock:
                 if self.ready:
@@ -694,19 +695,14 @@ def _keyboard(robot):
 
 
 def _allowed(header, peer):
-    if peer[0] in LOOPBACK:
-        return True
     token = os.environ.get("INSERT_ARM_TOKEN", "")
-    return bool(token) and header.get("token") == token
+    if token:
+        return header.get("token") == token
+    return peer[0] in LOOPBACK
 
 
-def serve(robot, host, port):
-    if host in {"0.0.0.0", "::"} and not os.environ.get("INSERT_ARM_TOKEN"):
-        print("[agx] remote clients are rejected until INSERT_ARM_TOKEN is set. Keep the physical e-stop.", flush=True)
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((host, port))
-    server.listen(1)
+def serve(robot, server):
+    host, port = server.getsockname()
     print(f"[agx] listening on {host}:{port}", flush=True)
     while True:
         conn, addr = server.accept()
@@ -822,13 +818,22 @@ def main():
     parser.add_argument("--addr", default=DEFAULT_ADDR)
     parser.add_argument("--dry-robot", action="store_true")
     args = parser.parse_args()
-    robot = RobotCore(dry=args.dry_robot)
-    robot.start(args.addr)
-    threading.Thread(target=_keyboard, args=(robot,), daemon=True).start()
-    try:
-        serve(robot, args.host, args.port)
-    finally:
-        robot.close()
+    def hangup(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGHUP, hangup)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Claim the endpoint before connecting to hardware on a repeated launch.
+        server.bind((args.host, args.port))
+        server.listen(1)
+        robot = RobotCore(dry=args.dry_robot)
+        try:
+            robot.start(args.addr)
+            threading.Thread(target=_keyboard, args=(robot,), daemon=True).start()
+            serve(robot, server)
+        finally:
+            robot.close()
 
 
 if __name__ == "__main__":
