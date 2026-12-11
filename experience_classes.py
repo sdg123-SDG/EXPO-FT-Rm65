@@ -13,6 +13,18 @@ import numpy as np
 CLASS_ORDER = ("expert", "failure", "success", "human")
 
 
+def commit_episode(sink, processor, buffer_lock, stats, episode, metrics, *, success, device_fault):
+    """Commit only operator-labeled episodes to replay and task statistics."""
+    if device_fault:
+        sink._transitions.clear()
+        metrics["hardware/aborted_episode"] = 1
+        return
+    sink.flush_transitions()
+    with buffer_lock:
+        processor.on_episode_done(success)
+    stats.on_episode_done(episode, success, metrics)
+
+
 def chronological_indices(size, capacity, insert_index):
     size = int(size)
     capacity = int(capacity)

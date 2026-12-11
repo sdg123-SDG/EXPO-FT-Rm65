@@ -22,7 +22,7 @@ from expo_ft.agents import initialize_checkpoint_dir
 from expo_ft.agents.alg.batch_utils import CRITIC_CAMERA_KEYS
 from expo_ft.data.replay_buffer import create_replay_buffer, _critic_key_to_storage
 from expo_ft.data.batch_processor import BatchProcessor
-from expo_ft.env.env_client import EnvClientWrapper
+from expo_ft.env.env_client import EnvClient, EnvClientWrapper
 from expo_ft.env.droid_utils import process_droid_dataset
 from expo_ft.utils.log_utils import EpisodeState, TrainingStats
 from expo_ft.utils.loop_utils import AsyncChunkSampler, EpisodeSink
@@ -36,7 +36,7 @@ import openpi.training.sharding as openpi_sharding
 
 import warnings
 
-from experience_classes import hold_splits_segment
+from experience_classes import commit_episode, hold_splits_segment
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 FLAGS = flags.FLAGS
@@ -102,8 +102,27 @@ config_flags.DEFINE_config_file(
 )
 
 
+class InsertClient(EnvClient):
+    def _call_operation(self, operation, request, *, retry=False):
+        # A new rollout connection may belong to a different physical scene.
+        return super()._call_operation(operation, request, retry=False)
+
+
+class InsertEnvironment(EnvClientWrapper):
+    def __init__(self, env_creation_request, host, port):
+        self.client = InsertClient(host=host, port=port)
+        self.retry_motion = False
+        self.env_id, self.task_description = self.client.create_env(env_creation_request)
+
+    def _call(self, op_name, thunk):
+        # The simulator recovery path implicitly resets and resumes the episode.
+        # Propagate a lost real session so its pending transitions die with it.
+        return thunk()
+
+
 def main(_):
     init_logging()
+    is_insert = FLAGS.config_task.env_type == "insert_real"
     is_libero90 = FLAGS.config_task.env_type in {"libero90_task1", "libero90_task2", "libero90_task21", "insert_real"}
     if FLAGS.stop_after_one_update and (FLAGS.update_type != "episode" or not FLAGS.checkpoint_model):
         raise ValueError("A one-update run requires episode updates and model checkpointing.")
@@ -138,6 +157,9 @@ def main(_):
         resume=FLAGS.resume,
         max_to_keep=2 if is_libero90 else 100,
     )
+    if FLAGS.resume and not resuming:
+        checkpoint_manager.close()
+        raise FileNotFoundError(f"No saved learner checkpoint to resume in {checkpoint_dir}")
 
     profile_steps = int(os.environ.get("EXPO_PROFILE_UPDATES", "0"))
     resume_live_sim = os.environ.get("EXPO_RESUME_LIVE_SIM") == "1"
@@ -341,7 +363,8 @@ def main(_):
         "video_dir": train_video_dir,
     }
     logging.info("Creating environment...")
-    env = EnvClientWrapper(
+    env_cls = InsertEnvironment if is_insert else EnvClientWrapper
+    env = env_cls(
         env_creation_request=train_env_creation_request,
         host=FLAGS.client_host,
         port=FLAGS.client_port
@@ -352,9 +375,7 @@ def main(_):
         logging.info("Reusing the simulator reset at the saved episode boundary")
     else:
         env.reset()
-    if FLAGS.config_task.env_type == "insert_real":
-        # A lost step reply must not be sent to the arm a second time.
-        env.retry_motion = False
+    if is_insert:
         # The first reset has no learner update behind it. Release as soon as the scene is ready.
         env.client.release_policy(env.env_id)
     logging.info(f"Created training environment {env.env_id}")
@@ -410,7 +431,8 @@ def main(_):
         # A batch prefetched after the previous update was sampled before this
         # episode was inserted. Drop it and draw again.
         _drop_prefetched_batch()
-        sink.flush_transitions()
+        if not is_insert:
+            sink.flush_transitions()
         if FLAGS.stop_after_one_update:
             num_updates = min(num_updates, 1)
             logging.info("Starting single learner update with replay_queue_size=%d", FLAGS.replay_queue_size)
@@ -457,6 +479,7 @@ def main(_):
     hold_baseline = None
     episodes_since_update = 0
     transitions_since_update = 0
+    transitions_at_episode_start = 0
     combine_rng = jax.random.PRNGKey(FLAGS.seed + 100)
     first_step_of_episode = True
 
@@ -480,7 +503,7 @@ def main(_):
         # Start the next chunk's inference once exactly `delay` actions remain in the plan.
         sampler.launch(agent, observation, len(action_plan), action_type)
 
-        is_insert = FLAGS.config_task.env_type == "insert_real"
+        device_fault = is_insert and bool(env.client.device_fault)
         motion_enabled = bool(getattr(env.client, "motion_enabled", True)) if is_insert else True
 
         with timer.context("plan"):
@@ -597,7 +620,7 @@ def main(_):
             sink.record_transition(i, transition)
             transitions_since_update += 1
 
-        can_update = training_log.ep_count >= FLAGS.warmup_episodes and i >= FLAGS.batch_size
+        can_update = not device_fault and training_log.ep_count >= FLAGS.warmup_episodes and i >= FLAGS.batch_size
         if FLAGS.update_type == "step" and can_update:
             if FLAGS.num_updates > 0:
                 run_agent_updates(FLAGS.num_updates, step_metrics)
@@ -609,19 +632,15 @@ def main(_):
         if done:
             # Reset starts now; the updates below run while the robot homes.
             pending_reset = reset_executor.submit(env.reset)
-            device_fault = is_insert and bool(getattr(env.client, "device_fault", False))
+            commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
+                           success=success, device_fault=device_fault)
             if device_fault:
-                # Link and controller faults are not task failures. Drop the episode.
-                sink._transitions.clear()
-                logging.warning("device fault; this episode was not inserted into the replay")
-            else:
-                sink.flush_transitions()
-            with buffer_lock:
-                batch_processor.on_episode_done(success)
+                transitions_since_update = transitions_at_episode_start
+                logging.warning("Hardware abort at env step %d; discarded episode", i)
             last_control_start = None
             sampler.on_episode_end()
 
-            if not can_update:
+            if not can_update and not device_fault:
                 transitions_since_update = 0  # no catch-up burst when updates first unlock
             if FLAGS.update_type == "episode" and can_update:
                 run_agent_updates(updates_due(), step_metrics)
@@ -631,10 +650,10 @@ def main(_):
                     run_agent_updates(updates_due(), step_metrics)
                     episodes_since_update = 0
 
-            if is_libero90:
-                logging.info("%s episode=%d env_step=%d success=%s replay=%d", FLAGS.config_task.env_type, training_log.ep_count + 1,
+            transitions_at_episode_start = transitions_since_update
+            if is_libero90 and not device_fault:
+                logging.info("%s episode=%d env_step=%d success=%s replay=%d", FLAGS.config_task.env_type, training_log.ep_count,
                              i, success, len(replay_buffer))
-            training_log.on_episode_done(episode_log, success, step_metrics)
             episode_log.reset()
             with buffer_lock:
                 batch_processor.on_episode_start()
@@ -674,6 +693,8 @@ def main(_):
         training_log.maybe_add_success_rate(i, step_metrics)
         sink.record_log(i, step_metrics)
 
+    if is_insert:
+        sink._transitions.clear()  # max_steps can fall in the middle of an unlabeled episode
     sink.flush_all()
 
     if FLAGS.checkpoint_model:

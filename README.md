@@ -10,7 +10,7 @@
 - `s` 或 `f` 立刻取消策略运动。下一次策略运动要同时满足：场景已经按 `r`、控制器已经确认 `set_arm_stop`、学习者更新已经结束。
 - Critic 在四类有效 8 步窗口都出现之后，每个 minibatch 各抽 16 条，并独立重复 20 次。某一类还是空的时候，这一轮退回原来的均匀采样。VLA 仍只从成功轨迹抽 64 条；Edit 另抽 64 条均匀样本。`--critic_sampling=uniform` 保留原来的采样。对应的 EXPO-FT 改动在 `patches/expo_ft_insert.diff`，训练脚本启动前会打上这些补丁。
 - 回合结束时奖励为 1（成功）或 0（失败），然后按回合更新。
-- 超参数与 LIBERO task 1 的在线脚本一致：seed 7，replan 8，每回合 3 次更新，batch 64，UTD 20，`offline_ratio=0`。
+- Insert 采用 seed 7、replan 8、每个有效回合 3 次更新、batch 64、UTD 20 和 `offline_ratio=0`。Task 1 最终对照实验每回合更新 8 次。
 - 初始策略是 Insert π0.5 50k：`expo_pi05_insert_gripper_direction_lora` 的 step 50000。
 - 动作是 6 个关节目标（弧度，与 `robot.csv` 的角度同一坐标系）加夹爪意图。模型的 `+1` 闭合，对应真机 `set_gripper_position` 信号 1；`-1` 张开，对应信号 1000。这和遥操的开度单位相同。控制频率 10 Hz。单拍关节变化限制为 8 度。
 
@@ -26,12 +26,15 @@ AGX 可以监听局域网地址，但非本机连接必须带相同的 `INSERT_A
 
 ## 启动顺序
 
+50k 示教中的 `robot.csv` 和下发关节目标都使用控制器坐标。在线观测、拖动示教、8° 限幅和 CANFD 编码使用相同的 J2/J3/J5 符号。双视角按 D435i 的 global-time 帧配对，腕相机和关节反馈取该时刻之前最近的样本，夹爪取该时刻已经发送的意图。`s/f` 的结果保持到 reset。设备中断计入 `hardware/aborted_episode`，只有带任务标签的回合进入成功率、warmup 和回合更新。
+
 1. 在 AGX 上，用已经能导入 RealSense 和 `vdo-rm65b` 的环境：
 
 ```bash
 cd /home/agx/insert-real-online
 export INSERT_ARM_TOKEN=一组只在现场使用的口令
-python agx_robot.py --addr 192.168.1.18:8080
+PYTHONPATH="/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}" \
+  /home/agx/RM65_PICO_Linux/.venv/bin/python agx_robot.py --addr 192.168.1.18:8080
 ```
 
 先不要按 `r`。这一步会连接控制器并退出残留的拖动示教，不会自动运动。
@@ -47,6 +50,8 @@ ssh -p 60022 -N -o ExitOnForwardFailure=yes -R 127.0.0.1:18112:10.201.44.254:181
 ```bash
 bash /root/disk/Residual-RL/Insert/real-online/scripts/train_online_insert.sh
 ```
+
+新实验的默认目录名带 UTC 时间。恢复某次实验时，使用 `--resume --run_name=<已保存的运行名>`。
 
 4. 在服务器上另开一个终端，拨入学习者并连到隧道后面的 AGX：
 

@@ -7,7 +7,10 @@ import socket
 import subprocess
 import sys
 import time
+import threading
+from collections import deque
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -17,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 from load_insert_demos import load_insert_demos
 from experience_classes import (
     CLASS_ORDER,
+    commit_episode,
     continuous_starts,
     draw_stratified,
     hold_splits_segment,
@@ -182,6 +186,14 @@ def test_hold_pause_teach_and_label():
         send_frame(sock, {"op": "observe"})
         done, _ = recv_frame(sock)
         assert done["done"] is True and done["success"] is True
+        send_frame(sock, {"op": "operator", "key": "f"})
+        recv_frame(sock)
+        send_frame(sock, {"op": "observe"})
+        repeated, _ = recv_frame(sock)
+        assert repeated["done"] and repeated["success"] and repeated["reward"] == 1
+        send_frame(sock, {"op": "reset"})
+        reset, _ = recv_frame(sock)
+        assert not reset["done"] and not reset["success"] and reset["reward"] == 0
         send_frame(sock, {"op": "close"})
         recv_frame(sock)
         sock.close()
@@ -378,8 +390,17 @@ def test_faults_are_not_task_failures_and_keys_survive():
     assert _stop_reply_accepted({"command": "set_arm_stop", "arm_stop": True}) is True
     assert _stop_reply_accepted({"set_arm_stop": True, "arm_err": 1}) is False
     assert _stop_reply_accepted({"arm_stop": True, "arm_err": 1}) is False
-    trainer = (ROOT / "train_insert_real.py").read_text(encoding="utf-8")
-    assert "sink._transitions.clear()" in trainer
+    sink, processor, stats = Mock(), Mock(), Mock()
+    sink._transitions = [object()]
+    metrics = {}
+    commit_episode(sink, processor, threading.Lock(), stats, object(), metrics, success=False, device_fault=True)
+    assert metrics == {"hardware/aborted_episode": 1} and sink._transitions == []
+    stats.on_episode_done.assert_not_called()
+    processor.on_episode_done.assert_not_called()
+    sink.flush_transitions.assert_not_called()
+    commit_episode(sink, processor, threading.Lock(), stats, object(), metrics, success=False, device_fault=False)
+    processor.on_episode_done.assert_called_once_with(False)
+    stats.on_episode_done.assert_called_once()
 
     robot = RobotCore(dry=True)
     robot._fault_unlocked("link lost")
@@ -546,7 +567,35 @@ def _connect(port):
     raise RuntimeError(f"dry robot did not listen: {last}")
 
 
+def test_d435i_anchor_pairs_only_preceding_samples():
+    from agx_robot import RobotCore, _Camera
+
+    now = time.time_ns()
+    ms = 1_000_000
+    def camera(samples):
+        cam = _Camera.__new__(_Camera)
+        cam.changed = threading.Condition()
+        cam.frames = deque((now + offset * ms, np.full((480, 640, 3), pixel, dtype=np.uint8))
+                           for offset, pixel in samples)
+        return cam
+
+    robot = RobotCore(dry=False)
+    robot.cameras = {"image": camera([(-75, 1), (-50, 2)]), "wrist": camera([(-65, 3), (-40, 4)])}
+    robot.joint_history.append((now - 60 * ms, np.full(6, -30.0)))
+    robot.gripper_history.extend([(now - 70 * ms, -1.0), (now - 40 * ms, 1.0)])
+    with patch.object(robot, "_measured_deg_unlocked"), patch("agx_robot.time.time_ns", return_value=now):
+        header, payload = robot.observe()
+        image, wrist = unpack_images(payload)
+        assert (image[112,112,0], wrist[112,112,0]) == (2, 3)
+        assert header["wrist_ns"] <= header["image_ns"] and header["feedback_ns"] <= header["image_ns"]
+        np.testing.assert_allclose(header["state"], [*np.deg2rad([-30.0]*6), -1])
+        robot.cameras["wrist"] = camera([(-40, 4)])
+        fault, _ = robot.observe()
+        assert fault["device_fault"] and fault["done"] and not fault["motion_enabled"]
+
+
 if __name__ == "__main__":
+    test_d435i_anchor_pairs_only_preceding_samples()
     test_joint_frame_matches_dataset()
     test_pad_and_images()
     test_one_episode()

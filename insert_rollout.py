@@ -91,7 +91,9 @@ def handle(request, arm):
         return dict(env_id="insert-real", task_description=PROMPT)
     if op == "reset":
         header, payload = arm.call("reset", timeout=None)
-        return dict(observation=_observation(header, payload), done=False)
+        if header.get("device_fault"):
+            raise RuntimeError("AGX reported a device fault during reset")
+        return dict(observation=_observation(header, payload), done=bool(header["done"]))
     if op == "release_policy":
         header, payload = arm.call("release", timeout=5)
         return dict(

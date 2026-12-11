@@ -4,6 +4,13 @@ set -euo pipefail
 ROOT=/root/disk/Residual-RL/Insert/real-online
 D=/root/disk/Residual-RL/EXPO-FT-libero90-task1
 E="$D/expo-ft"
+DEFAULT_RUN=insert_real_sft50000_seed7
+# A new experiment gets its own directory. Resume targets an explicitly
+# named run (or the original run for pre-existing launch commands).
+RUN_NAME="${DEFAULT_RUN}_$(date -u +%Y%m%dT%H%M%S%N)"
+for arg in "$@"; do
+  case "$arg" in --resume|--resume=true|--overwrite|--overwrite=true) RUN_NAME="$DEFAULT_RUN" ;; esac
+done
 SFT="$D/checkpoints/sft/expo_pi05_insert_gripper_direction_lora/insert_pi05_gripper_direction_30k_seed0/50000"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -21,7 +28,7 @@ exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --config.pi05_weight_loader_path="$SFT/params" \
   --config.pi05_assets_dir="$SFT/assets" \
   --config.pi05_asset_id=local/insert_gripper_direction \
-  --run_name=insert_real_sft50000_seed7 \
+  --run_name="${INSERT_RUN_NAME:-$RUN_NAME}" \
   --output_dir="$ROOT/runs" \
   --client_host=127.0.0.1 \
   --client_port=18120 \

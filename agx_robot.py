@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -45,6 +46,14 @@ CLOSE_POSITION = 1
 OPEN_POSITION = 1000
 LOOPBACK = {"127.0.0.1", "::1"}
 LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
+MAX_SENSOR_AGE_NS = 300_000_000
+
+
+def _at_or_before(history, anchor_ns):
+    for timestamp, value in reversed(history):
+        if timestamp <= anchor_ns:
+            return timestamp, value
+    raise RuntimeError("no preceding sensor sample for the D435i frame")
 
 
 def _stop_reply_accepted(reply):
@@ -115,6 +124,9 @@ class RobotCore:
         self.last_rx = time.monotonic()
         self.link = None
         self.cameras = None
+        self.joint_history = deque(maxlen=64)
+        self.gripper_history = deque(maxlen=64)
+        self.last_observation = None
         self._q_deg = np.array([-6.41, -29.90, -31.74, 0.83, -96.71, -4.74], dtype=np.float64)
 
     def start(self, addr):
@@ -125,11 +137,8 @@ class RobotCore:
             sys.path.insert(0, str(VDO_ROOT))
         if DEPS_ROOT.is_dir() and str(DEPS_ROOT) not in sys.path:
             sys.path.insert(0, str(DEPS_ROOT))
-        from real.json_codec import apply_joint_axis_sign, decode_arm_state
         from real.json_link import JsonArmLink, parse_real_addr
 
-        self._decode = decode_arm_state
-        self._axis = apply_joint_axis_sign
         host, port = parse_real_addr(addr)
         with self.command_lock:
             self.link = JsonArmLink.connect(host, port, timeout_s=8.0)
@@ -184,7 +193,7 @@ class RobotCore:
                     print("[agx] clutch ON", flush=True)
                 else:
                     print("[agx] pause stays on; stop was not confirmed", flush=True)
-            elif key in {"s", "f"} and not self.waiting_reset:
+            elif key in {"s", "f"} and not self.waiting_reset and not self.episode_closed:
                 self._end_episode_unlocked(key)
 
     def reset(self):
@@ -233,16 +242,27 @@ class RobotCore:
         return self.observe()
 
     def observe(self):
-        image, wrist = self._images()
-        state = self._state()
+        try:
+            if self.dry:
+                image, wrist = self._images()
+                state = self._state()
+                timestamps = {}
+            else:
+                image, wrist, state, timestamps = self._aligned_observation()
+            payload = pack_images(image, wrist)
+            self.last_observation = state, timestamps, payload
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.revoke(f"observation unavailable: {exc}")
+            if self.last_observation is None:
+                raise
+            # The terminal reply lets the learner discard this episode. Its
+            # cached observation is never a new training sample.
+            state, timestamps, payload = self.last_observation
         with self.command_lock:
             device_fault = self.fault is not None
             success = self.latch == "s" and not device_fault
             labeled = self.latch in {"s", "f"} and not device_fault
             done = labeled or device_fault
-            if labeled:
-                self._end_episode_unlocked("s" if success else "f")
-                self.latch = None
             motion_enabled = self._motion_enabled_unlocked()
             scene_adjusted = self.scene_adjusted
             stop_confirmed = self.stop_confirmed
@@ -262,8 +282,9 @@ class RobotCore:
             stop_confirmed=stop_confirmed,
             learner_released=learner_released,
             device_fault=device_fault,
+            **timestamps,
         )
-        return header, pack_images(image, wrist)
+        return header, payload
 
     def release_learner(self):
         """Enable policy motion after the scene is ready and the learner has finished."""
@@ -376,7 +397,8 @@ class RobotCore:
         self.clutch = False
         self.replan_hold = False
         self._leave_drag_unlocked()
-        self._request_controller_stop_unlocked()
+        if not self._request_controller_stop_unlocked():
+            self.fault = "episode stop was not confirmed"
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
     def _fault_unlocked(self, reason):
@@ -431,13 +453,27 @@ class RobotCore:
         )
 
     def _images(self):
-        if self.dry:
-            base = np.zeros((480, 640, 3), dtype=np.uint8)
-            base[:, :, 1] = 180
-            wrist = np.zeros((480, 640, 3), dtype=np.uint8)
-            wrist[:, :, 0] = 180
-            return pad_square(base), pad_square(wrist)
-        return pad_square(self.cameras["image"].latest()), pad_square(self.cameras["wrist"].latest())
+        base = np.zeros((480, 640, 3), dtype=np.uint8)
+        base[:, :, 1] = 180
+        wrist = np.zeros((480, 640, 3), dtype=np.uint8)
+        wrist[:, :, 0] = 180
+        return pad_square(base), pad_square(wrist)
+
+    def _aligned_observation(self):
+        with self.command_lock:
+            self._measured_deg_unlocked()
+            feedback_ns = self.joint_history[-1][0]
+        # Camera waits never hold the operator's controller lock.
+        anchor_ns, image = self.cameras["image"].frame_at(feedback_ns, anchor=True)
+        wrist_ns, wrist = self.cameras["wrist"].frame_at(anchor_ns, anchor=False)
+        with self.command_lock:
+            joint_ns, degrees = _at_or_before(self.joint_history, anchor_ns)
+            gripper_ns, intent = _at_or_before(self.gripper_history, anchor_ns)
+        if time.time_ns() - min(anchor_ns, wrist_ns, joint_ns) > MAX_SENSOR_AGE_NS:
+            raise RuntimeError("aligned observation is stale")
+        state = np.r_[np.deg2rad(degrees), intent].astype(np.float32)
+        times = dict(image_ns=anchor_ns, wrist_ns=wrist_ns, feedback_ns=joint_ns, gripper_ns=gripper_ns)
+        return pad_square(image), pad_square(wrist), state, times
 
     def _state(self):
         with self.command_lock:
@@ -459,13 +495,17 @@ class RobotCore:
         if self.dry or self.link is None:
             return self._q_deg.copy()
         raw = self.link.rpc({"command": "get_current_arm_state"}, timeout_s=1.0)
-        state = self._decode(raw)
+        from real.json_codec import decode_arm_state
+        state = decode_arm_state(raw)
         if int(getattr(state, "arm_err", 0) or 0) or int(getattr(state, "sys_err", 0) or 0):
             raise RuntimeError(f"controller error arm={state.arm_err} sys={state.sys_err}")
-        degrees = np.asarray(self._axis(state.joint), dtype=np.float64).reshape(6)
+        # Insert 50k uses controller degrees in robot.csv and in the outgoing
+        # transport payload. The MDH sign conversion belongs to the simulator.
+        degrees = np.asarray(state.joint, dtype=np.float64).reshape(6)
         if not np.isfinite(degrees).all():
             raise RuntimeError("non-finite joint feedback")
         self._q_deg = degrees
+        self.joint_history.append((time.time_ns(), degrees.copy()))
         return degrees.copy()
 
     def _send_joints_unlocked(self, degrees):
@@ -503,6 +543,7 @@ class RobotCore:
             return False
         self.gripper = intent
         self.gripper_confirmed = True
+        self.gripper_history.append((time.time_ns(), intent))
         return True
 
     def _toggle_drag(self):
@@ -563,10 +604,13 @@ class _Camera:
         config = rs.config()
         config.enable_device(found[0].get_info(rs.camera_info.serial_number))
         config.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 30)
+        for sensor in found[0].query_sensors():
+            if sensor.supports(rs.option.global_time_enabled):
+                sensor.set_option(rs.option.global_time_enabled, 1)
         self.pipe.start(config)
-        self.frame = None
-        self.stamp = 0.0
-        self.lock = threading.Lock()
+        self.global_time = rs.timestamp_domain.global_time
+        self.frames = deque(maxlen=16)
+        self.changed = threading.Condition()
         self.alive = True
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -577,21 +621,33 @@ class _Camera:
                 frame = self.pipe.wait_for_frames(1000).get_color_frame()
             except RuntimeError:
                 continue
-            if not frame:
+            if not frame or frame.get_frame_timestamp_domain() != self.global_time:
                 continue
+            stamp = round(frame.get_timestamp() * 1_000_000)
             rgb = np.asanyarray(frame.get_data())[:, :, ::-1].copy()
-            with self.lock:
-                self.frame = rgb
-                self.stamp = time.monotonic()
+            with self.changed:
+                if self.frames and stamp <= self.frames[-1][0]:
+                    continue
+                self.frames.append((stamp, rgb))
+                self.changed.notify_all()
 
-    def latest(self, max_age=0.3):
-        with self.lock:
-            frame, stamp = self.frame, self.stamp
-        if frame is None or time.monotonic() - stamp > max_age:
-            raise RuntimeError("camera frame is stale")
-        if frame.shape != (480, 640, 3):
-            raise RuntimeError(f"unexpected camera shape {frame.shape}")
-        return frame
+    def frame_at(self, timestamp, *, anchor):
+        # Wait until this stream covers the requested instant. Only the base
+        # camera advances the anchor; the wrist always looks backwards.
+        with self.changed:
+            covered = self.changed.wait_for(
+                lambda: self.frames and self.frames[-1][0] >= timestamp,
+                timeout=MAX_SENSOR_AGE_NS / 1e9,
+            )
+            if not covered:
+                raise RuntimeError("camera has no fresh global-time frame")
+            sample = self.frames[-1] if anchor else _at_or_before(self.frames, timestamp)
+        stamp, image = sample
+        if not 0 <= time.time_ns() - stamp <= MAX_SENSOR_AGE_NS:
+            raise RuntimeError("camera frame is stale or its clock is ahead")
+        if image.shape != (480, 640, 3):
+            raise RuntimeError(f"unexpected camera shape {image.shape}")
+        return sample
 
     def close(self):
         self.alive = False
