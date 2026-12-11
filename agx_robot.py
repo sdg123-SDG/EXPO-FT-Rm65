@@ -106,10 +106,7 @@ def _hold_acknowledged(link, reply, deadline):
 
 
 def _send_gripper_command(link, payload):
-    """Write one gripper command and do not read a reply.
-
-    This controller accepts the position command and does not answer it.
-    """
+    """Write one target. A successful socket write gives no position feedback."""
     send_only = getattr(link, "send_only", None)
     if send_only is not None:
         send_only(payload)
@@ -213,8 +210,8 @@ class RobotCore:
                 break
 
     def _connect_controller(self):
-        from real.json_link import JsonArmLink
-        return JsonArmLink.connect(*self.controller_addr, timeout_s=1.0)
+        from insert_controller_link import InsertControllerLink
+        return InsertControllerLink.connect(*self.controller_addr, timeout_s=1.0)
 
     def _disconnect_unlocked(self):
         self.held_degrees = None
@@ -255,9 +252,11 @@ class RobotCore:
             with self.command_lock:
                 if self.drag:
                     intent = self.teach_next_grip
-                    if self._set_manual_gripper_unlocked(intent):
+                    if self._set_manual_gripper_unlocked(intent, force_send=True):
                         self.teach_next_grip = -intent
-                        print(f"[agx] teach gripper command {intent:+.0f}", flush=True)
+                        position = CLOSE_POSITION if intent > 0 else OPEN_POSITION
+                        print(f"[agx] O: intent={intent:+.0f} set_gripper_position={position} "
+                              "sent; actual jaw position unknown", flush=True)
                     else:
                         self._fault_unlocked("teach gripper command was not sent")
             return
@@ -832,12 +831,12 @@ class RobotCore:
         with self.command_lock:
             return self._set_manual_gripper_unlocked(intent)
 
-    def _set_manual_gripper_unlocked(self, intent):
+    def _set_manual_gripper_unlocked(self, intent, *, force_send=False):
         if self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
             return False
-        return self._set_gripper_unlocked(intent)
+        return self._set_gripper_unlocked(intent, force_send=force_send)
 
-    def _set_gripper_unlocked(self, intent):
+    def _set_gripper_unlocked(self, intent, *, force_send=False):
         intent = gripper_intent(intent)
         if self.dry:
             self.gripper = intent
@@ -845,7 +844,7 @@ class RobotCore:
             return True
         if self.link is None:
             return False
-        if intent == self.gripper and self.gripper_confirmed:
+        if not force_send and intent == self.gripper and self.gripper_confirmed:
             return True
         position = CLOSE_POSITION if intent > 0 else OPEN_POSITION
         payload = {"command": "set_gripper_position", "position": position, "block": False}
@@ -1014,10 +1013,13 @@ def _keyboard(robot):
                         # The learner requests reset only after it has saved this label's replay.
                         with robot.command_lock:
                             pending = robot.latch is not None
+                            unlabeled = not robot.episode_closed and not pending
                             robot.quitting_after_label = pending
                         if pending:
                             print("[agx] episode labeled; waiting for replay save before exit", flush=True)
                             robot.labeled_episode_reset.wait()
+                        elif unlabeled:
+                            print("[agx] q: exiting an unlabeled episode; it will not enter replay", flush=True)
                     print("[agx] quit", flush=True)
                     robot.close()
                     os._exit(0)

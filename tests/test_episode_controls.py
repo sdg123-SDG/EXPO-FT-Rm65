@@ -24,6 +24,7 @@ class EpisodeControls(unittest.TestCase):
             {"command": "start_drag_teach", "drag_teach": True},
             {"command": "stop_drag_teach", "drag_teach": True},
         ]
+        arm.gripper = 1.0  # The preceding policy already sent close.
         arm.gripper_confirmed = True
         arm.on_key("O")
         arm.link.send_only.assert_not_called()
@@ -31,15 +32,15 @@ class EpisodeControls(unittest.TestCase):
         self.assertTrue(arm.drag)
         arm.link.send_only.assert_not_called()
         with patch.object(arm, "_measured_deg_unlocked", return_value=arm._q_deg):
-            for expected in (1., -1.):
+            for expected in (1., -1., 1.):
                 arm.on_key("O")
                 for _ in range(3):
                     action, kind = arm.step(None, "hold", arm.motion_epoch)
                     self.assertEqual((action[6], kind), (expected, "human"))
         arm.on_key("g")
         arm.on_key("O")
-        self.assertEqual([c.args[0]["position"] for c in arm.link.send_only.call_args_list], [1, 1000])
-        self.assertEqual([intent for _, intent in arm.gripper_history], [1.0, -1.0])
+        self.assertEqual([c.args[0]["position"] for c in arm.link.send_only.call_args_list], [1, 1000, 1])
+        self.assertEqual([intent for _, intent in arm.gripper_history], [1.0, -1.0, 1.0])
 
     def test_windows_synthetic_key_repeats_do_not_toggle_or_delay_g(self):
         keys = ConsoleKeys.__new__(ConsoleKeys)

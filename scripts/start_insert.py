@@ -109,7 +109,7 @@ def launch(check, resume, warmup_from=()):
             if key == "q" and arm_ready and not quitting:
                 sessions["agx"].stdin.write(b"q")
                 quitting = True
-                print("[pc] Exit requested. Waiting for AGX to finish the current label.", flush=True)
+                print("[pc] q received; closing this session after any labeled replay is saved.", flush=True)
             elif key == "\x03" or (key == "q" and not arm_ready):
                 print("[pc] Stopping the Insert session.", flush=True)
                 return
