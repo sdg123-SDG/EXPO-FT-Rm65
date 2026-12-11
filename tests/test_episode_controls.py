@@ -9,9 +9,57 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agx_robot import ObservationUnavailable, RobotCore
+from scripts.insert_keyboard import ConsoleKeys, _InputRecord
 
 
 class EpisodeControls(unittest.TestCase):
+    def test_momentary_teach_gripper_commands_and_action_labels(self):
+        arm = RobotCore(dry=False)
+        arm.link = Mock()
+        arm.link.rpc.side_effect = [
+            {"arm_stop": True},
+            {"command": "start_drag_teach", "drag_teach": True},
+            {"command": "stop_drag_teach", "drag_teach": True},
+        ]
+        arm.gripper_confirmed = True
+        arm.on_key("[")  # no momentary control outside teach
+        arm.link.send_only.assert_not_called()
+        arm.on_key("t")
+        self.assertTrue(arm.drag)
+        arm.link.send_only.assert_not_called()
+        with patch.object(arm, "_measured_deg_unlocked", return_value=arm._q_deg):
+            arm.on_key("[")
+            arm.on_key("[")
+            action, kind = arm.step(None, "hold", arm.motion_epoch)
+            self.assertEqual((action[6], kind), (1.0, "human"))
+            arm.on_key("]")
+            arm.on_key("]")
+            action, kind = arm.step(None, "hold", arm.motion_epoch)
+            self.assertEqual((action[6], kind), (-1.0, "human"))
+        arm.on_key("t")
+        arm.on_key("]")
+        self.assertEqual([c.args[0]["position"] for c in arm.link.send_only.call_args_list], [1, 1000])
+        self.assertEqual([intent for _, intent in arm.gripper_history], [1.0, -1.0])
+
+    def test_windows_key_down_repeat_up_and_focus(self):
+        keys = ConsoleKeys.__new__(ConsoleKeys)
+        keys.pressed = set()
+        record = _InputRecord()
+        record.type = 1
+        record.event.key.virtual_key = ord("O")
+        record.event.key.character = "o"
+        record.event.key.down = True
+        self.assertEqual(keys._edge(record), "[")
+        self.assertIsNone(keys._edge(record))
+        record.event.key.down = False
+        self.assertEqual(keys._edge(record), "]")
+        self.assertIsNone(keys._edge(record))
+        record.event.key.down = True
+        self.assertEqual(keys._edge(record), "[")
+        record.type = 0x10
+        record.event.focused = False
+        self.assertEqual(keys._edge(record), "]")
+
     def test_second_pause_during_sensor_read_then_label(self):
         for key in ("f", "s"):
             with self.subTest(key=key):

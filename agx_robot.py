@@ -142,6 +142,7 @@ class RobotCore:
         self.controller_addr = None
         self.next_probe = 0.0
         self.drag = False
+        self.teach_grip_pressed = False
         self.replan_hold = False
         self.waiting_reset = False
         self.ready = False
@@ -257,8 +258,19 @@ class RobotCore:
                 self.scene_adjusted = True
             print("[agx] scene marked adjusted", flush=True)
             return
+        if key in {"[", "]"}:
+            with self.command_lock:
+                if self.drag and (key == "[" or self.teach_grip_pressed):
+                    closed = key == "["
+                    if self._set_manual_gripper_unlocked(1.0 if closed else -1.0):
+                        self.teach_grip_pressed = closed
+                    else:
+                        self._fault_unlocked("teach gripper command was not sent")
+            return
         if key in {"o", "c"}:
-            self._set_gripper(-1.0 if key == "o" else 1.0)
+            with self.command_lock:
+                if not self.drag:
+                    self._set_manual_gripper_unlocked(-1.0 if key == "o" else 1.0)
             return
         with self.command_lock:
             if key == "r" and self.waiting_reset and not self.ready:
@@ -809,9 +821,12 @@ class RobotCore:
 
     def _set_gripper(self, intent):
         with self.command_lock:
-            if self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
-                return False
-            return self._set_gripper_unlocked(intent)
+            return self._set_manual_gripper_unlocked(intent)
+
+    def _set_manual_gripper_unlocked(self, intent):
+        if self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
+            return False
+        return self._set_gripper_unlocked(intent)
 
     def _set_gripper_unlocked(self, intent):
         intent = gripper_intent(intent)
@@ -855,6 +870,7 @@ class RobotCore:
                     print(f"[agx] {self.fault}", flush=True)
                     return
                 self._start_drag_unlocked()
+                self.teach_grip_pressed = False
                 self.paused = False  # Policy stays off; the learner records hand-guided actions.
                 self.drag = True
                 self.clutch = False
@@ -974,12 +990,15 @@ def _keyboard(robot):
             ready, _, _ = select.select([sys.stdin], [], [], 0.2)
             if not ready:
                 continue
-            key = sys.stdin.read(1)
-            if key in {"q", "\x03"}:
-                print("[agx] quit", flush=True)
-                robot.close()
-                os._exit(0)
-            _handle_operator_key(robot, key)
+            data = os.read(fd, 64)
+            if not data:
+                return
+            for key in data.decode("ascii", errors="ignore"):
+                if key in {"q", "\x03"}:
+                    print("[agx] quit", flush=True)
+                    robot.close()
+                    os._exit(0)
+                _handle_operator_key(robot, key)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, original)
 

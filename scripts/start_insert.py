@@ -19,6 +19,7 @@ EXPO = "/root/disk/Residual-RL/EXPO-FT-libero90-task1"
 PYTHON = EXPO + "/.venv/bin/python"
 AGX_PYTHON = "/home/agx/RM65_PICO_Linux/.venv/bin/python"
 TOKEN_REQUEST = "INSERT_SESSION_READ_TOKEN"
+console_keys = None
 
 
 def with_token(command):
@@ -48,13 +49,12 @@ def ssh_session(role, options, destination, command, events):
 
 
 def read_key():
-    import msvcrt
-    if msvcrt.kbhit():
-        key = msvcrt.getwch()
-        if key in ("\x00", "\xe0"):
-            msvcrt.getwch()
-        else:
-            return key.lower()
+    from insert_keyboard import ConsoleKeys
+
+    global console_keys
+    if console_keys is None:
+        console_keys = ConsoleKeys(sys.stdin)
+    return console_keys.next_key()
 
 
 def launch(check, resume, warmup_from=()):
@@ -103,7 +103,7 @@ def launch(check, resume, warmup_from=()):
             key = None if check else read_key()
             if key == "q":
                 return
-            if key and key in "rgtaocsf" and operator_ready:
+            if key and key in "rgtacsf[]" and operator_ready:
                 try:
                     sessions["agx"].stdin.write(key.encode("ascii"))
                 except OSError:
