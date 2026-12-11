@@ -1,4 +1,5 @@
 """CPU-only fault injection. Every network socket points to loopback."""
+import json
 import socket
 import sys
 import tempfile
@@ -127,6 +128,17 @@ class Recovery(unittest.TestCase):
             self.assertNotEqual(client.motion_epoch, old_epoch)
             self.assertEqual(client.step(env, TARGET)[1], "policy")
 
+            robot.on_key("g")
+            client.get_observation(env)
+            robot.on_key("t")
+            self.assertEqual(client.step(env, [], mode="hold")[1], "hold")  # previous pause epoch
+            client.get_observation(env)
+            self.assertFalse(client.paused or client.motion_enabled or client.get_info_for_step(env)[0])
+            correction, kind = client.step(env, [], mode="hold")
+            self.assertEqual(kind, "human")
+            robot.on_key("g")
+            client.get_observation(env)
+            self.assertTrue(client.paused)
             robot.online = False  # even the stop ACK is lost
             robot.on_key("f")
             robot.on_key("s")
@@ -138,16 +150,38 @@ class Recovery(unittest.TestCase):
             stats, processor, lock = TrainingStats(), Mock(), threading.Lock()
             sink = EpisodeSink(processor, lock, None, None, None, save_buffer=False,
                                checkpoint_model=False, checkpoint_interval=0, start_step=0)
-            sink.record_transition(1, {"actions": TARGET})
+            sink.record_transition(1, {"actions": TARGET, "is_hil": False})
+            sink.label_last(0.0, 1.0, False)
+            sink.record_transition(2, {"actions": correction.tolist(), "is_hil": kind == "human"})
             sink.label_last(reward, mask, done)
-            commit_episode(sink, processor, lock, stats, EpisodeState(), {},
+            episode = EpisodeState()
+            episode.record_step({}, 0, "policy", TARGET, 0)
+            episode.record_step({}, 0, kind, correction, reward)
+            commit_episode(sink, processor, lock, stats, episode, {},
                            success=success, device_fault=client.device_fault)
             processor.on_episode_done.assert_called_once_with(False)
-            processor.insert_transition.assert_called_once_with(
-                dict(actions=TARGET, rewards=0.0, masks=0.0, dones=True))
+            rows = [call.args[0] for call in processor.insert_transition.call_args_list]
+            self.assertEqual(rows, [
+                dict(actions=TARGET, is_hil=False, rewards=0.0, masks=1.0, dones=False),
+                dict(actions=correction.tolist(), is_hil=True, rewards=0.0, masks=0.0, dones=True)])
             self.assertEqual((stats.ep_count, list(stats.ep_successes)), (1, [0.0]))
             robot.online = True
             reset_with_confirmation()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                client.observation_log = Path(tmp) / "issues.jsonl"
+                with patch.object(robot, "_aligned_observation",
+                                  side_effect=agx_robot.ObservationUnavailable("D405: stale frame")):
+                    client.get_observation(env)
+                    self.assertTrue(client.paused)
+                    self.assertFalse(client.device_fault or client.get_info_for_step(env)[0])
+                    client.get_observation(env)
+                record, = client.observation_log.read_text().splitlines()
+                self.assertIn("D405", json.loads(record)["detail"])
+                client.observation_log = None
+            robot.on_key("g")
+            client.get_observation(env)
+            self.assertTrue(client.motion_enabled)
 
             # Drop the TCP reply after a policy action reached the controller.
             original_exchange = arm._exchange

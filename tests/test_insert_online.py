@@ -398,8 +398,8 @@ def test_faults_are_not_task_failures_and_keys_survive():
     stats.on_episode_done.assert_not_called()
     processor.on_episode_done.assert_not_called()
     sink.flush_transitions.assert_not_called()
-    commit_episode(sink, processor, threading.Lock(), stats, object(), metrics, success=False, device_fault=False)
-    processor.on_episode_done.assert_called_once_with(False)
+    commit_episode(sink, processor, threading.Lock(), stats, Mock(ep_len=0), metrics, success=True, device_fault=False)
+    processor.on_episode_done.assert_not_called()
     stats.on_episode_done.assert_called_once()
 
     robot = RobotCore(dry=True)
@@ -590,8 +590,9 @@ def test_d435i_anchor_pairs_only_preceding_samples():
         assert header["wrist_ns"] <= header["image_ns"] and header["feedback_ns"] <= header["image_ns"]
         np.testing.assert_allclose(header["state"], [*np.deg2rad([-30.0]*6), -1])
         robot.cameras["wrist"] = camera([(-40, 4)])
-        fault, _ = robot.observe()
-        assert fault["device_fault"] and fault["done"] and not fault["motion_enabled"]
+        held, _ = robot.observe()
+        assert held["paused"] and not held["device_fault"] and not held["done"] and not held["motion_enabled"]
+        assert "D405" in held["observation_issue"]["detail"]
 
 
 if __name__ == "__main__":

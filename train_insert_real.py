@@ -106,9 +106,11 @@ config_flags.DEFINE_config_file(
 class InsertClient(EnvClient):
     motion_epoch = -1
     paused = False
+    observation_log = None
+    last_issue_ns = None
 
     def _call_operation(self, operation, request, *, retry=False):
-        if operation == "step" and request.get("mode") == "policy":
+        if operation == "step":
             request = dict(request, motion_epoch=self.motion_epoch)
         recovering = False
         while True:
@@ -130,6 +132,16 @@ class InsertClient(EnvClient):
         if operation == "get_observation":
             self.motion_epoch = response["motion_epoch"]
             self.paused = response["paused"]
+            issue = response.get("observation_issue")
+            if issue and issue["time_ns"] != self.last_issue_ns:
+                logging.warning("AGX observation: %s", issue)
+                if self.observation_log:
+                    try:
+                        with open(self.observation_log, "a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(issue) + "\n")
+                    except OSError:
+                        logging.exception("Could not save the observation diagnostic")
+                self.last_issue_ns = issue["time_ns"]
         return response
 
 
@@ -394,6 +406,8 @@ def main(_):
         host=FLAGS.client_host,
         port=FLAGS.client_port
     )
+    if is_insert:
+        env.client.observation_log = os.path.join(log_dir, "observation_issues.jsonl")
     if resume_live_sim:
         if not resuming or not is_libero90 or env.get_info_for_step()[0]:
             raise RuntimeError("Expected a resumed Task 1 run with the simulator already reset")
@@ -532,16 +546,18 @@ def main(_):
                     if hold_baseline is None:
                         hold_baseline = previous_state
                 previous_epoch = env.client.motion_epoch
-                previous_state = np.array(observation["state"], copy=True)
+                previous_state = np.array(observation["state"], copy=True) if observation is not None else None
             
         # Observation history for the replan_steps < delay fallback (no-op otherwise).
-        sampler.observe(observation)
         with timer.context("info"):
             done, success, reward, mask = env.get_info_for_step()
+        if not (is_insert and done):
+            sampler.observe(observation)
         sink.label_last(reward, mask, done)  # outcome of the previous action
 
         # Start the next chunk's inference once exactly `delay` actions remain in the plan.
-        sampler.launch(agent, observation, len(action_plan), action_type)
+        if not (is_insert and done):
+            sampler.launch(agent, observation, len(action_plan), action_type)
 
         device_fault = is_insert and bool(env.client.device_fault)
         motion_enabled = bool(getattr(env.client, "motion_enabled", True)) if is_insert else True
@@ -601,7 +617,8 @@ def main(_):
 
         with timer.context("act"):
             if done and is_libero90:
-                real_action = np.asarray(action_plan[0] if action_plan else observation["state"], dtype=np.float64)
+                real_action = None if is_insert else np.asarray(
+                    action_plan[0] if action_plan else observation["state"], dtype=np.float64)
             elif send_policy:
                 action = action_plan.popleft()
                 last_control_start = time.time()
@@ -631,13 +648,17 @@ def main(_):
         step_metrics["timing/network_ms"] = env.pop_network_ms()
         timer.tock("total")
         timer.tick("post_step")
-        episode_log.record_step(observation, len(action_plan), action_type, real_action, reward)
+        if is_insert and (done or action_type == "hold"):
+            # No action to count. A terminal reward labels the last executed action.
+            episode_log.ep_return += reward
+        else:
+            episode_log.record_step(observation, len(action_plan), action_type, real_action, reward)
 
         # A human override or a hold discards the plan and any in-flight inference.
         if action_type in {"human", "hold"}:
             action_plan.clear()
             sampler.on_human_takeover()
-        if is_insert and action_type == "hold" and hold_baseline is None:
+        if is_insert and not done and action_type == "hold" and hold_baseline is None:
             # The observation at the start of the hold, after the previous action.
             hold_baseline = np.asarray(observation["state"], dtype=np.float64).reshape(-1).copy()
 

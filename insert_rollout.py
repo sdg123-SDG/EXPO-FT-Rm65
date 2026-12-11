@@ -93,6 +93,8 @@ class ArmClient:
 
 
 def _observation(header, payload):
+    if not payload and header.get("status") == "no_observation" and header.get("done"):
+        return None  # An immediate label before the first frame has no training sample.
     image, wrist = unpack_images(payload)
     state = np.asarray(header["state"], dtype=np.float32)
     if state.shape != (7,) or not np.isfinite(state).all():
@@ -134,7 +136,7 @@ def handle(request, arm):
             header, _payload = arm.call("step", mode=CONTROL_POLICY, action=action.tolist(),
                                         motion_epoch=request["motion_epoch"])
         elif mode == CONTROL_HOLD:
-            header, _payload = arm.call("step", mode=CONTROL_HOLD)
+            header, _payload = arm.call("step", mode=CONTROL_HOLD, motion_epoch=request.get("motion_epoch", -1))
         else:
             raise ValueError(f"unsupported control mode {mode}")
         executed = np.asarray(header["action"], dtype=np.float64).reshape(-1)
@@ -155,6 +157,7 @@ def handle(request, arm):
             device_fault=bool(header.get("device_fault", False)),
             paused=header["paused"],
             motion_epoch=header["motion_epoch"],
+            observation_issue=header.get("observation_issue"),
         )
         if op == "get_observation":
             body["observation"] = _observation(header, payload)

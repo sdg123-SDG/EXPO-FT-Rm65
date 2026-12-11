@@ -20,8 +20,11 @@ def commit_episode(sink, processor, buffer_lock, stats, episode, metrics, *, suc
         metrics["hardware/aborted_episode"] = 1
         return
     sink.flush_transitions()
-    with buffer_lock:
-        processor.on_episode_done(success)
+    # An immediate label counts as an episode with zero actions. Upstream
+    # interprets an empty [start, end) success range as a full buffer wrap.
+    if episode.ep_len:
+        with buffer_lock:
+            processor.on_episode_done(success)
     stats.on_episode_done(episode, success, metrics)
 
 
