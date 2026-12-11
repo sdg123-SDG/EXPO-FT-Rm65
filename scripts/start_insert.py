@@ -57,7 +57,7 @@ def read_key():
             return key.lower()
 
 
-def launch(check, resume):
+def launch(check, resume, warmup_from=()):
     if not check and (os.name != "nt" or not sys.stdin.isatty()):
         raise RuntimeError("Open start-insert.cmd in an interactive Windows console.")
     arm_port, pc_port, learner_port = (19112, 19113, 19120) if check else (18112, 18113, 18120)
@@ -65,6 +65,8 @@ def launch(check, resume):
                    else "exec bash scripts/train_online_insert.sh")
     if resume:
         learner_cmd += " --resume --run_name=" + shlex.quote(resume)
+    if warmup_from:
+        learner_cmd += " --warmup_from=" + shlex.quote(",".join(warmup_from))
     agx_cmd = (f"cd {AGX_ROOT} && export INSERT_SESSION_ID={secrets.token_hex(16)} PYTHONPATH=/usr/lib/python3/dist-packages"
                f'${{PYTHONPATH:+:$PYTHONPATH}} && exec {AGX_PYTHON} -u agx_robot.py'
                f" --host 127.0.0.1 --port {arm_port}")
@@ -168,11 +170,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="exercise the chain with a simulated arm and learner")
     mode.add_argument("--resume", metavar="RUN", help="resume a saved server run")
+    mode.add_argument("--warmup-from", metavar="RUN", nargs="+",
+                      help="seed a new run with completed online replay from these server runs")
     args = parser.parse_args()
-    if args.resume and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.resume):
+    run_names = [args.resume] if args.resume else args.warmup_from or []
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in run_names):
         parser.error("expected a run directory name")
     try:
-        launch(args.check, args.resume)
+        launch(args.check, args.resume, args.warmup_from)
     except KeyboardInterrupt:
         print("Session stopped.")
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

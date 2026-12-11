@@ -17,6 +17,7 @@
 - `r` 场景就绪，`g` 暂停或恢复，`t` 切换拖动示教，`s` / `f` 标记成功或失败，`q` 结束本次会话。
 - `.\start-insert.cmd --check` 使用独立端口、模拟机械臂和 CPU 测试程序，检查两段 SSH、双视角数据、HOLD 和按键回传。生产端口为 AGX 18112、电脑 18113、Learner 18120，自检使用 19112、19113、19120。
 - `.\start-insert.cmd --resume 已保存的运行名` 从服务器现有断点恢复。默认启动创建带 UTC 时间的新实验目录。
+- `.\start-insert.cmd --warmup-from 运行名一 运行名二` 从这些运行读取已完整落盘的在线回合，并在新运行中继续累计 warmup。新运行使用 50k SFT 初始化，源运行保持原样。服务器会在连接 AGX 前打印导入的回合和步数。
 
 入口使用 Windows 上的 Python、OpenSSH、已有的 `sdg` 别名和 AGX 登录密钥。图像和轨迹通过电脑内存转发，replay、训练日志和 checkpoint 都在服务器。
 

@@ -72,6 +72,7 @@ flags.DEFINE_enum(
 flags.DEFINE_integer("keep_period", None, "Keep checkpoints every N steps.")
 flags.DEFINE_boolean("overwrite", False, "Overwrite existing checkpoint directory.")
 flags.DEFINE_boolean("resume", False, "Resume training from checkpoint.")
+flags.DEFINE_list("warmup_from", [], "Existing Insert run names whose completed replay episodes seed this new run.")
 flags.DEFINE_string("output_dir", "./logs", "Directory for logs and checkpoints.")
 flags.DEFINE_integer("fsdp_devices", 1, "Number of FSDP devices for sharding.")
 
@@ -172,6 +173,12 @@ def main(_):
     is_libero90 = FLAGS.config_task.env_type in {"libero90_task1", "libero90_task2", "libero90_task21", "insert_real"}
     if FLAGS.stop_after_one_update and (FLAGS.update_type != "episode" or not FLAGS.checkpoint_model):
         raise ValueError("A one-update run requires episode updates and model checkpointing.")
+    warmup_episodes = []
+    if FLAGS.warmup_from:
+        if not is_insert or FLAGS.resume or FLAGS.overwrite or not FLAGS.checkpoint_buffer:
+            raise ValueError("--warmup_from requires a new Insert run with replay persistence")
+        from warmup_replay import load_warmup_replay
+        warmup_episodes = load_warmup_replay(FLAGS.output_dir, FLAGS.warmup_from, FLAGS.run_name)
     assert FLAGS.offline_ratio >= 0.0 and FLAGS.offline_ratio <= 1.0
 
     if FLAGS.batch_size % jax.device_count() != 0:
@@ -332,6 +339,17 @@ def main(_):
     )
 
     start_step = 0
+    warmup_outcomes = []
+    if warmup_episodes:
+        imported_steps = sum(map(len, warmup_episodes))
+        if len(replay_buffer) + imported_steps >= FLAGS.max_steps:
+            raise ValueError("Imported replay and expert data exceed the available replay capacity")
+        from warmup_replay import seed_warmup_replay
+        start_step = seed_warmup_replay(batch_processor, checkpoint_dir_path, warmup_episodes)
+        warmup_outcomes = [float(episode[-1]["rewards"]) for episode in warmup_episodes]
+        logging.info("Imported %d completed online warmup episodes (%d transitions) from %s",
+                     len(warmup_outcomes), start_step, ", ".join(FLAGS.warmup_from))
+        warmup_episodes.clear()
     if resuming:
         agent = restore_checkpoint(checkpoint_manager, agent)
         if hasattr(agent, "cache_infer_params"):
@@ -432,8 +450,9 @@ def main(_):
     training_log = TrainingStats(
         ep_count=(replay_buffer.count_episodes_chronological()
                   - sum(bool(row["dones"]) for row in dataset)
-                  if resuming else 0),
+                  if resuming else len(warmup_outcomes)),
     )
+    training_log.ep_successes.extend(warmup_outcomes)
     if resuming:
         logging.info("Resuming: ep_count set to %d (episodes in replay buffer).", training_log.ep_count)
 

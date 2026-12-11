@@ -838,8 +838,14 @@ class RobotCore:
 
     def _toggle_drag(self):
         with self.command_lock:
-            if self.waiting_reset or self.episode_closed or not self.learner_released or not self.stop_confirmed:
-                print("[agx] drag unavailable until episode, learner and controller are ready", flush=True)
+            if self.waiting_reset or self.episode_closed:
+                print("[agx] t 未生效：请在出现「摆好后按 r」后按 r 开始回合。", flush=True)
+                return
+            if not self.learner_released:
+                print("[agx] t 未生效：场景已确认，正在等 Learner 放行。", flush=True)
+                return
+            if not self.stop_confirmed:
+                print("[agx] t 未生效：控制器尚未确认保持。", flush=True)
                 return
             starting = not self.drag
             self.motion_epoch += 1
