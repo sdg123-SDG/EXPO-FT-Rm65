@@ -31,6 +31,7 @@ from protocol import (
     PROMPT,
     clip_joint_command,
     gripper_intent,
+    joints_inside_limits,
     pack_images,
     pad_square,
     radians_from_degrees,
@@ -80,6 +81,25 @@ def _stop_reply_accepted(reply):
     return reply.get("arm_stop") is True or reply.get("set_arm_stop") is True
 
 
+def _hold_acknowledged(link, reply, deadline):
+    # The controller may interleave CANFD feedback or an untagged receive
+    # indication before the identifiable movej / trajectory reply.
+    while isinstance(reply, dict) and time.monotonic() <= deadline:
+        if (reply.get("status") in (False, "false", "error")
+                or reply.get("arm_err") or reply.get("sys_err")
+                or any(reply.get(k) is False for k in ("receive_state", "movej", "state", "trajectory_state"))):
+            return False
+        if reply.get("command") == "movej" or ("command" not in reply and "movej" in reply):
+            return any(reply.get(k) is True for k in ("receive_state", "movej", "state"))
+        if reply.get("state") == "current_trajectory_state":
+            return reply.get("trajectory_state") is True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        reply = link.recv_json(timeout_s=remaining)
+    return False
+
+
 def _send_gripper_command(link, payload):
     """Write one gripper command and do not read a reply.
 
@@ -126,6 +146,7 @@ class RobotCore:
         self.gripper_confirmed = False
         self.stop_requested = False
         self.stop_confirmed = True
+        self.held_degrees = None
         self.scene_ready = False
         self.scene_adjusted = False
         # Real episodes stay disabled until the learner finishes its update.
@@ -169,6 +190,7 @@ class RobotCore:
         return JsonArmLink.connect(*self.controller_addr, timeout_s=1.0)
 
     def _disconnect_unlocked(self):
+        self.held_degrees = None
         self.clutch = False
         self.ready = False
         self.stop_confirmed = False
@@ -180,6 +202,11 @@ class RobotCore:
     def _prepare_controller_unlocked(self):
         if not self.dry and self.link is None:
             self.link = self._connect_controller()
+        if self.held_degrees is not None and self.stop_confirmed and not self.drag:
+            # Normal episode reset on the same connection. Verify the pose;
+            # never issue another stop or drive back to an old target.
+            self._verify_hold_unlocked(self.held_degrees)
+            return
         if not self._request_controller_stop_unlocked():
             raise RuntimeError("controller stop unconfirmed")
         self._stop_drag_unlocked(required=self.drag)
@@ -212,7 +239,7 @@ class RobotCore:
         with self.command_lock:
             if key == "r" and self.waiting_reset:
                 if not self.stop_confirmed:
-                    print("[agx] reset refused; set_arm_stop was not confirmed", flush=True)
+                    print("[agx] reset refused; stop was not confirmed", flush=True)
                     return
                 self.ready = True
                 self.scene_ready = True
@@ -224,7 +251,7 @@ class RobotCore:
                     self.clutch = False
                     self.paused = True
                     self.motion_epoch += 1
-                    if not self._request_controller_stop_unlocked():
+                    if not self._hold_current_pose_unlocked():
                         self._disconnect_unlocked()
                         print("[agx] paused; controller stop unconfirmed, waiting for reconnect", flush=True)
                         return
@@ -487,6 +514,7 @@ class RobotCore:
         commanded = clip_joint_command(current, command[:6], MAX_JOINT_STEP_DEG)
         if not self._set_gripper_unlocked(intent):
             return None
+        self.held_degrees = None
         self._send_joints_unlocked(commanded)
         return np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
 
@@ -506,8 +534,8 @@ class RobotCore:
                 print(f"[agx] outcome held in process memory only: {exc}", flush=True)
         if self.drag:
             self._leave_drag_unlocked()
-        if not self._request_controller_stop_unlocked():
-            self.fault = "episode stop was not confirmed"
+        if not self._hold_current_pose_unlocked():
+            self.fault = self.fault or "episode hold was not confirmed"
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
     def _fault_unlocked(self, reason):
@@ -534,10 +562,69 @@ class RobotCore:
             self.fault = f"drag teach did not exit: {exc}"
             print(f"[agx] {self.fault}", flush=True)
 
+    def _fresh_hold_feedback_unlocked(self):
+        started = time.monotonic_ns()
+        degrees = self._measured_deg_unlocked()
+        if time.monotonic_ns() - started > MAX_SENSOR_AGE_NS:
+            raise RuntimeError("hold feedback was stale")
+        return degrees
+
+    def _verify_hold_unlocked(self, target):
+        # Same settling window as RM65_PICO_Linux/scripts/latest_bridge.py.
+        samples = deque(maxlen=4)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            measured = self._fresh_hold_feedback_unlocked()
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if np.max(np.abs(measured - target)) <= 0.05:
+                samples.append((now, measured.copy()))
+                if len(samples) >= 3 and now - samples[0][0] >= 0.09:
+                    if np.max(np.ptp([q for _, q in samples], axis=0)) <= 0.01:
+                        return
+            else:
+                samples.clear()
+            time.sleep(0.05)
+        raise TimeoutError("joint feedback did not settle at the measured hold target")
+
+    def _hold_current_pose_unlocked(self):
+        """Normal operator hold. Never resend an ambiguous movej."""
+        self.stop_requested = True
+        self.stop_confirmed = False
+        if self.dry:
+            self.stop_confirmed = True
+            return True
+        if self.link is None or self.drag:
+            return False
+        try:
+            target = self.held_degrees
+            if target is None:
+                from real.json_codec import encode_joint_deg
+                target = self._fresh_hold_feedback_unlocked()
+                if not joints_inside_limits(np.deg2rad(target)):
+                    raise ValueError("measured hold target exceeds joint limits")
+                # Feedback is already in the controller joint frame.
+                payload = dict(command="movej", joint=encode_joint_deg(target), v=10, r=0, trajectory_connect=0)
+                deadline = time.monotonic() + 3.0
+                reply = self.link.rpc(payload, timeout_s=3.0)
+                if not _hold_acknowledged(self.link, reply, deadline):
+                    raise RuntimeError("controller did not accept measured-pose hold")
+            self._verify_hold_unlocked(target)
+        except Exception as exc:
+            self.held_degrees = None
+            print(f"[agx] measured-pose hold unconfirmed: {exc}", flush=True)
+            return False
+        self.held_degrees = target.copy()
+        self.stop_confirmed = True
+        print("[agx] measured-pose hold confirmed by joint feedback", flush=True)
+        return True
+
     def _request_controller_stop_unlocked(self):
         """Ask the controller to stop. A reply is not a field-verified physical stop."""
         self.stop_requested = True
         self.stop_confirmed = False
+        self.held_degrees = None
         if self.dry:
             self.stop_confirmed = True
             return True

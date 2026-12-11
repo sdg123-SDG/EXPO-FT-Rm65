@@ -23,7 +23,9 @@ ROBOT_HOST = "127.0.0.1"
 CONTROL_POLICY = "policy"
 CONTROL_HUMAN = "human"
 CONTROL_HOLD = "hold"
-STEP_TIMEOUT_S = 5.0
+# An in-flight step can wait on the operator's measured-pose hold (fresh
+# feedback, up to 3 s for acceptance and 3 s for settling).
+STEP_TIMEOUT_S = 10.0
 
 # RM65-B MJCF ranges checked by preview_target before a transport command.
 # Same radian frame as the Insert dataset. Do not apply a second axis-sign flip.

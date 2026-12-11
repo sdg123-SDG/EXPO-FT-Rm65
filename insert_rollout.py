@@ -116,7 +116,7 @@ def handle(request, arm):
             raise RuntimeError("AGX reported a device fault during reset")
         return dict(observation=_observation(header, payload), done=bool(header["done"]))
     if op == "release_policy":
-        header, payload = arm.call("release", timeout=5)
+        header, payload = arm.call("release")
         return dict(
             observation=_observation(header, payload),
             done=bool(header.get("done", False)),

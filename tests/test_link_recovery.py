@@ -38,6 +38,9 @@ class MemoryArm(RobotCore):
         def rpc(msg, **kwargs):
             if not self.online:
                 raise ConnectionResetError("unplugged")
+            if msg["command"] == "movej":
+                self.writes.append("movej")
+                return {"command": "movej", "receive_state": True}
             return {"arm_stop": True, "command": msg["command"], "drag_teach": True}
         link.rpc = rpc
         link.send_only.side_effect = lambda msg: self.writes.append(msg["command"])
@@ -60,6 +63,11 @@ class MemoryArm(RobotCore):
 
 class Recovery(unittest.TestCase):
     def test_failure_pause_and_transport(self):
+        # The server CPU test has no AGX hardware SDK.
+        codec = Mock(encode_joint_deg=lambda q: [round(float(v) * 1000) for v in q])
+        codec_patch = patch.dict(sys.modules, {"real.json_codec": codec})
+        codec_patch.start()
+        self.addCleanup(codec_patch.stop)
         robot = MemoryArm()
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
@@ -114,7 +122,7 @@ class Recovery(unittest.TestCase):
             self.assertFalse(client.motion_enabled)
             robot.on_key("g")
             self.assertEqual(client.step(env, TARGET)[1], "hold")
-            self.assertEqual(writes, robot.writes)
+            self.assertEqual(writes + ["movej"], robot.writes)
             client.get_observation(env)
             self.assertNotEqual(client.motion_epoch, old_epoch)
             self.assertEqual(client.step(env, TARGET)[1], "policy")
