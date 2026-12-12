@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from pico_gripper import PicoGripper
 from scripts.insert_startup_home import HOME_TOLERANCE_DEG, TARGET_CONTROLLER_DEG
 
 from protocol import (
@@ -47,10 +48,6 @@ from protocol import (
 VDO_ROOT = Path("/home/agx/SDG-VLA-RM65/vdo-rm65b")
 DEPS_ROOT = Path("/home/agx/SDG-VLA-RM65/deps")
 DEFAULT_ADDR = "192.168.1.18:8080"
-# Match the force-grasp parameters recorded in the Insert demonstrations.
-GRASP_SPEED = 500
-GRASP_FORCE = 500
-OPEN_POSITION = 1000
 LOOPBACK = {"127.0.0.1", "::1"}
 LINK_TIMEOUT_S = float(os.environ.get("INSERT_LINK_TIMEOUT_S", "30"))
 MAX_SENSOR_AGE_NS = 300_000_000
@@ -117,24 +114,7 @@ def _send_gripper_command(link, payload):
     """Send a gripper command. Socket success does not verify the grasp."""
     if payload.get("command") not in {"set_gripper_pick_on", "set_gripper_position"}:
         raise ValueError("expected an Insert gripper command")
-    send_only = getattr(link, "send_only", None)
-    if send_only is not None:
-        send_only(payload)
-        return
-    import json
-
-    line = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\r\n"
-    if not link._lock.acquire(timeout=0.2):
-        raise TimeoutError("controller send lock deadline exceeded")
-    try:
-        previous = link._sock.gettimeout()
-        try:
-            link._sock.settimeout(0.2)
-            link._sock.sendall(line)
-        finally:
-            link._sock.settimeout(previous)
-    finally:
-        link._lock.release()
+    link.send_only(payload)
 
 
 class RobotCore:
@@ -149,7 +129,7 @@ class RobotCore:
         self.controller_addr = None
         self.next_probe = 0.0
         self.drag = False
-        self.teach_next_grip = 1.0
+        self.grip = PicoGripper()
         self.replan_hold = False
         self.waiting_reset = False
         # A launch gets one initial scene confirmation. Controller recovery,
@@ -163,7 +143,6 @@ class RobotCore:
         self.episode_closed = False
         self.fault = None
         self.gripper = -1.0
-        self.gripper_confirmed = False
         self.stop_requested = False
         self.stop_confirmed = True
         self.held_degrees = None
@@ -234,7 +213,9 @@ class RobotCore:
 
     def _connect_controller(self):
         from insert_controller_link import InsertControllerLink
-        return InsertControllerLink.connect(*self.controller_addr, timeout_s=1.0)
+        link = InsertControllerLink.connect(*self.controller_addr, timeout_s=1.0)
+        link.gripper_listener = self.grip.receive
+        return link
 
     def _disconnect_unlocked(self):
         # Retain a verified hold only as a readback reference. Every policy
@@ -242,7 +223,7 @@ class RobotCore:
         self.clutch = False
         self.ready = False
         self.stop_confirmed = False
-        self.gripper_confirmed = False
+        self.grip = PicoGripper()
         if self.link is not None:
             self.link.close()
             self.link = None
@@ -285,6 +266,7 @@ class RobotCore:
             if self.closing:
                 return
             self.closing = True
+            self.grip.cancel()
             self.waiting_reset = False
             if not (self.episode_closed and self.stop_confirmed and not self.drag):
                 self._fault_unlocked("robot closed", hold_position=self.fault is None and self.slow_stop_acknowledged is None)
@@ -299,12 +281,11 @@ class RobotCore:
     def on_key(self, key):
         if key == "O":  # Windows operator's teach-only gripper toggle.
             with self.command_lock:
-                if self.drag:
-                    intent = self.teach_next_grip
-                    if self._set_manual_gripper_unlocked(intent, force_send=True):
-                        self.teach_next_grip = -intent
-                        print(f"[agx] O: gripper intent={intent:+.0f} sent; jaw feedback unavailable", flush=True)
-                    else:
+                if self.drag and not self.paused and not self.episode_closed and not self.closing:
+                    current, source = self.grip.toggle_basis(self.gripper)
+                    intent = -current
+                    print(f"[agx] O: {source}={current:+.0f} requested={intent:+.0f}", flush=True)
+                    if not self._set_manual_gripper_unlocked(intent, force_send=self.grip.target is None):
                         self._fault_unlocked("teach gripper command was not sent")
             return
         key = key.strip().lower()[:1]
@@ -360,6 +341,7 @@ class RobotCore:
                 self._end_episode_unlocked(key)
 
     def _pause_unlocked(self):
+        self.grip.cancel()
         self.paused = True
         self.clutch = self.replan_hold = False
         self.motion_epoch += 1
@@ -380,7 +362,7 @@ class RobotCore:
 
     def _accept_scene_unlocked(self):
         self._measured_deg_unlocked()
-        if not self._set_gripper_unlocked(-1.0):
+        if not self._set_gripper_unlocked(-1.0, force_send=True):
             raise RuntimeError("gripper open command was not sent")
         self.scene_key = "n"
         self.scene_ready = self.ready = True
@@ -391,6 +373,7 @@ class RobotCore:
 
     def reset(self, check_peer=lambda: None):
         with self.command_lock:
+            self.grip.cancel()
             if self.closing:
                 raise RolloutDisconnected("robot endpoint is closing")
             self.recorded_steps = 0
@@ -674,6 +657,7 @@ class RobotCore:
         return np.concatenate((np.deg2rad(commanded), [self.gripper])).astype(np.float64)
 
     def _end_episode_unlocked(self, key):
+        self.grip.cancel()
         self.motion_epoch += 1
         self.labeled_episode_reset.clear()
         self.paused = False
@@ -697,6 +681,7 @@ class RobotCore:
         print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
 
     def _fault_unlocked(self, reason, *, hold_position=False):
+        self.grip.cancel()
         print(f"[agx] motion disabled: {reason}", flush=True)
         self.motion_epoch += 1
         self.paused = False
@@ -961,34 +946,56 @@ class RobotCore:
             return self._set_manual_gripper_unlocked(intent)
 
     def _set_manual_gripper_unlocked(self, intent, *, force_send=False):
-        if self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
+        if self.closing or self.episode_closed or self.waiting_reset or self.paused or self.fault or not self.stop_confirmed:
             return False
         return self._set_gripper_unlocked(intent, force_send=force_send)
+
+    @property
+    def gripper_confirmed(self):
+        opening = self.grip.opening()
+        if opening is None:
+            return False
+        return opening <= 1 if self.gripper > 0 else opening == 1000
 
     def _set_gripper_unlocked(self, intent, *, force_send=False):
         intent = gripper_intent(intent)
         if self.dry:
             self.gripper = intent
-            self.gripper_confirmed = True
             return True
         if self.link is None:
             return False
-        if not force_send and intent == self.gripper and self.gripper_confirmed:
-            return True
-        if intent > 0:
-            payload = {"command": "set_gripper_pick_on", "speed": GRASP_SPEED, "force": GRASP_FORCE, "block": False}
-        else:
-            payload = {"command": "set_gripper_position", "position": OPEN_POSITION, "block": False}
+        self.grip.submit(intent, force=force_send)
+        return self._dispatch_gripper_unlocked()
+
+    def _dispatch_gripper_unlocked(self):
         try:
-            _send_gripper_command(self.link, payload)
+            sent = self.grip.service(lambda payload: _send_gripper_command(self.link, payload))
         except Exception as exc:
-            self.gripper_confirmed = False
+            self.grip.cancel()
             print(f"[agx] gripper command was not sent: {exc}", flush=True)
             return False
-        self.gripper = intent
-        self.gripper_confirmed = True
-        self.gripper_history.append((time.time_ns(), intent))
+        if sent is not None:
+            # Only wire commands belong in the time-aligned replay, never an
+            # unsent target, an ACK, or an inferred jaw position.
+            self.gripper = sent
+            self.gripper_history.append((time.time_ns(), sent))
         return True
+
+    def _gripper_tick_unlocked(self):
+        if (self.closing or self.episode_closed or self.paused or self.fault
+                or not self.stop_confirmed or self.link is None or self.replan_hold):
+            self.grip.cancel()
+            return
+        if not self._dispatch_gripper_unlocked():
+            self._fault_unlocked("scheduled gripper write failed")
+
+    def run_gripper(self):
+        # Serve delayed targets even when the network or learner is idle.
+        # The same lock serializes arm reads, control changes and writes.
+        while not self.closing:
+            time.sleep(.02)
+            with self.command_lock:
+                self._gripper_tick_unlocked()
 
     def _enter_drag(self):
         with self.command_lock:
@@ -1003,6 +1010,7 @@ class RobotCore:
             if not self.stop_confirmed:
                 print("[agx] t 未生效：控制器尚未确认保持。", flush=True)
                 return
+            self.grip.cancel()
             self.motion_epoch += 1
             self.clutch = False
             if not self._hold_current_pose_unlocked():
@@ -1022,12 +1030,20 @@ class RobotCore:
             self.held_degrees = None
             self.drag = True
             self._start_drag_unlocked()
-            self.teach_next_grip = 1.0
+            if not self.dry and self.grip.opening() is None:
+                self.link.read_gripper_once()
             self.paused = False  # Policy stays off; the learner records hand-guided actions.
             self.replan_hold = False
-            print("[agx] drag teach ON: move the arm by hand", flush=True)
+            current, source = self.grip.toggle_basis(self.gripper)
+            if self.grip.opening() is not None:
+                # Retain the entry observation for the first tap even if the
+                # operator spends some time positioning the arm first.
+                self.grip.entry_basis = current
+            print(f"[agx] drag teach ON: move the arm by hand | {source}={current:+.0f}, "
+                  f"next O={-current:+.0f}", flush=True)
 
     def _finish_drag_unlocked(self):
+        self.grip.handover()
         self.motion_epoch += 1
         self._stop_drag_unlocked(required=True)
         self.drag = self.paused = self.clutch = False
@@ -1378,6 +1394,9 @@ def _serve_connection(robot, conn, peer, accepted):
                     "learner_released": robot.learner_released,
                     "gripper": robot.gripper,
                     "gripper_confirmed": robot.gripper_confirmed,
+                    "gripper_ack": robot.grip.ack,
+                    "gripper_opening": robot.grip.opening(),
+                    "gripper_pending": robot.grip.target,
                 }
             send_frame(conn, body)
         elif op == "close":
@@ -1407,6 +1426,8 @@ def main():
         robot = RobotCore(dry=args.dry_robot)
         try:
             robot.start(args.addr, reattach=args.reattach)
+            if not args.dry_robot:
+                threading.Thread(target=robot.run_gripper, daemon=True).start()
             threading.Thread(target=_keyboard, args=(robot,), daemon=True).start()
             serve(robot, server)
         finally:

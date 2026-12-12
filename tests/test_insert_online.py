@@ -377,20 +377,20 @@ def test_stop_and_gripper_must_be_accepted():
     gripper._send_joints_unlocked = Mock()
     policy_action = [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]
     assert gripper._execute_policy_unlocked(policy_action)[6] == 1.0
-    assert gripper.gripper == 1.0 and gripper.gripper_confirmed is True
+    assert gripper.gripper == 1.0 and gripper.gripper_confirmed is False
     assert gripper.link.gripper_payloads[-1] == {
         "command": "set_gripper_pick_on", "speed": 500, "force": 500, "block": False,
     }
     assert gripper._set_gripper_unlocked(1.0) is True
     assert len(gripper.link.gripper_payloads) == 1
     policy_action[6] = -1.0
+    gripper.grip.last_send_at -= .2  # Next PICO slot.
     assert gripper._execute_policy_unlocked(policy_action)[6] == -1.0
     assert gripper.gripper == -1.0
     assert gripper.link.gripper_payloads[-1] == {
         "command": "set_gripper_position", "position": 1000, "block": False,
     }
-    gripper.gripper = -1.0
-    gripper.gripper_confirmed = False
+    gripper.grip.last_send_at -= .2
     gripper.link.gripper_reply = "fail"
     gripper._send_joints_unlocked.reset_mock()
     policy_action[6] = 1.0

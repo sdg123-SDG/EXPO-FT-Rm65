@@ -8,6 +8,7 @@ import csv
 import json
 from pathlib import Path
 import sys
+import time
 from unittest.mock import patch
 
 import numpy as np
@@ -73,9 +74,13 @@ class MemorySocket:
         payload = json.loads(wire)
         if payload["command"] == "get_current_arm_state":
             reply = {"state": "current_arm_state", "arm_state": {"joint": self.feedback, "pose": [0] * 6}}
-            self.reply = json.dumps(reply).encode() + b"\r\n"
+            self.reply += json.dumps(reply).encode() + b"\r\n"
         elif payload["command"] in ("movej_canfd", "set_gripper_position", "set_gripper_pick_on"):
             self.sent.append(payload)
+            if payload["command"] != "movej_canfd":
+                # As on the shared controller socket, a generic ACK may precede
+                # the next joint reply. The transport must separate them.
+                self.reply += b'{"command":"set_gripper","state":true}\r\n'
         else:
             raise AssertionError(payload)
 
@@ -84,27 +89,56 @@ class MemorySocket:
         return data
 
 
+class ReplayClock:
+    """Advance controller send slots without waiting for wall-clock time."""
+    def __init__(self):
+        self.now = time.monotonic()
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.now += seconds
+
+
+class RecordedCamera:
+    """Supply a fresh pair at the feedback time without opening a camera."""
+    def cover(self, timestamp, source):
+        assert source == "D405"
+        self.wrist_ns = time.time_ns()
+        assert self.wrist_ns >= timestamp
+        return self.wrist_ns
+
+    def frame_at(self, timestamp, *, anchor):
+        stamp = time.time_ns() if anchor else self.wrist_ns
+        if anchor:
+            assert stamp >= timestamp
+        else:
+            assert stamp <= timestamp
+        return stamp, np.zeros((8, 8, 3), dtype=np.uint8)
+
+
 def verify():
     from agx_robot import DEPS_ROOT, VDO_ROOT, RobotCore
     sys.path[:0] = [str(DEPS_ROOT), str(VDO_ROOT)]
-    from real.json_link import JsonArmLink
+    from insert_controller_link import InsertControllerLink
 
     sock = MemorySocket()
     robot = RobotCore(dry=False)
-    robot.link = JsonArmLink(sock)
+    robot.link = InsertControllerLink(sock)
+    robot.link.gripper_listener = robot.grip.receive
     robot.clutch = True
-    class RecordedCamera:
-        # Image content is irrelevant to joint conversion. Trigger both camera
-        # callbacks at the feedback time without opening a camera.
-        def frame_at(self, timestamp, *, anchor):
-            return timestamp, np.zeros((8, 8, 3), dtype=np.uint8)
-
     robot.cameras = {"image": RecordedCamera(), "wrist": RecordedCamera()}
+    clock = ReplayClock()
+    last_pair = (0, 0)
+    previous_grip = None
     episodes = set()
-    frames = clipped = max_delta = 0
+    frames = clipped = max_delta = grip_packets = 0
     footer = None
     with patch("socket.socket", side_effect=AssertionError("offline test opened a socket")), \
-         patch("socket.create_connection", side_effect=AssertionError("offline test dialed a host")):
+         patch("socket.create_connection", side_effect=AssertionError("offline test dialed a host")), \
+         patch("time.monotonic", clock.monotonic), patch("time.sleep", clock.sleep):
         for line in sys.stdin:
             record = json.loads(line)
             if isinstance(record, dict):
@@ -114,16 +148,34 @@ def verify():
             assert footer is None
             ep, measured, target, grip, state, action = record
             sock.feedback = measured
-            robot._set_gripper(grip)
+            # This regression checks individual conversions. Give each sample
+            # its own gripper slot, independent of CPU speed while replaying.
+            clock.sleep(0.2)
+            sock.sent.clear()
+            accepted = robot._set_gripper(grip)
+            assert accepted
             header, _ = robot.observe()
-            assert not header["device_fault"] and header["motion_enabled"]
+            assert not header["device_fault"] and header["motion_enabled"] and not header["observation_cached"]
+            assert robot.grip.ack is True and not robot.grip.inflight, "missing simulated gripper ACK"
+            if grip != previous_grip:
+                expected_grip = ({"command": "set_gripper_pick_on", "speed": 500, "force": 500, "block": False}
+                                 if grip > 0 else {"command": "set_gripper_position", "position": 1000, "block": False})
+                assert sock.sent == [expected_grip]
+                previous_grip = grip
+                grip_packets += 1
+            else:
+                assert not sock.sent, "unexpected duplicate gripper packet after ACK"
+            pair = header["image_ns"], header["wrist_ns"]
+            assert all(stamp > previous for stamp, previous in zip(pair, last_pair))
+            assert header["feedback_ns"] <= header["wrist_ns"] <= header["image_ns"]
+            assert header["gripper_ns"] <= header["image_ns"]
+            last_pair = pair
             np.testing.assert_allclose(header["state"], state, rtol=0, atol=3e-7)
             np.testing.assert_allclose(np.rad2deg(action[:6]) * 1000, target, rtol=0, atol=0.02)
             assert action[6] == state[6] == grip
             if ep not in episodes:
                 robot.drag = True
-                with patch("agx_robot.time.sleep"):
-                    human, mode = robot.step([], "hold")
+                human, mode = robot.step([], "hold")
                 assert mode == "human"
                 np.testing.assert_allclose(human, state, rtol=0, atol=3e-7)
                 robot.drag = False
@@ -143,7 +195,8 @@ def verify():
             episodes.add(ep)
             frames += 1
     assert frames and footer == {"frames": frames, "episodes": len(episodes)}, "incomplete record stream"
-    print(f"PASS episodes={len(episodes)} frames={frames} clipped_frames={clipped} max_step_deg={max_delta/1000}")
+    print(f"PASS episodes={len(episodes)} frames={frames} clipped_frames={clipped} "
+          f"max_step_deg={max_delta/1000} gripper_packets={grip_packets}")
 
 
 if __name__ == "__main__":
