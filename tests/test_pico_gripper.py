@@ -58,6 +58,38 @@ class PicoGripperTest(unittest.TestCase):
         self.assertEqual([c for _, c in self.sent], [PICK, POSITION, PICK])
         self.assertEqual(arm.link.read_gripper_once.call_count, 2)
 
+    def test_direct_lowercase_and_uppercase_share_teach_only_toggle(self):
+        self.arm.on_key("g")
+        with patch("builtins.print") as messages:
+            self.arm.on_key("O")
+            self.arm.on_key("o")
+            self.assertIn("O 未执行", str(messages.call_args_list))
+        self.assertFalse(self.sent)
+        self.arm.on_key("t")
+        self.arm.on_key("o")
+        self.tick(.2)
+        self.arm.on_key("O")
+        self.assertEqual([k for _, k in self.sent], [PICK, POSITION])
+
+    def test_log_preserves_received_command_and_expiry_without_label(self):
+        import os
+        import tempfile
+        from scripts import insert_control_log
+        from agx_robot import _handle_operator_key
+        with tempfile.TemporaryDirectory() as root, patch.object(insert_control_log, "_fd", None):
+            insert_control_log.start_log(root, dry=False)
+            try:
+                _handle_operator_key(self.arm, "t")
+                _handle_operator_key(self.arm, "O")
+                self.tick(.2)
+                self.arm.close()
+            finally:
+                os.close(insert_control_log._fd)
+            log, = Path(root).rglob("real-*.log")
+            text = log.read_text(encoding="utf-8")
+            for line in ("received key=O", "requested=+1", "sent=+1", "no matched ACK", "robot closed"):
+                self.assertIn(line, text)
+
     def test_aperture_at_entry_overrules_command_even_if_first_tap_later(self):
         arm = self.arm
         self.policy(-1.)

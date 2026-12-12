@@ -170,6 +170,7 @@ class StartupRouting(unittest.TestCase):
             ("n", "learner", None),
         ]
         sessions = {role: Mock() for role in ("agx", "learner", "rollout")}
+        sessions["agx"].stdin.write.return_value = 1
         sessions["learner"].wait.return_value = 0
         with patch.object(launcher.os, "name", "nt"), patch.object(launcher.sys.stdin, "isatty", return_value=True), \
                 patch.object(launcher, "read_key", side_effect=[k for k, _, _ in events]), \

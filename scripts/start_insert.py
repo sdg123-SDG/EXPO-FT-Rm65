@@ -59,6 +59,12 @@ def read_key():
     return console_keys.next_key()
 
 
+def send_operator_key(agx, key):
+    if agx.stdin.write(key.encode("ascii")) != 1:
+        raise OSError("incomplete AGX key write")
+    print(f"[pc] {key!r} sent to AGX SSH; awaiting AGX output.", flush=True)
+
+
 def launch(check, resume, warmup_from=()):
     global console_keys
     if not check and (os.name != "nt" or not sys.stdin.isatty()):
@@ -85,6 +91,7 @@ def launch(check, resume, warmup_from=()):
     operator_ready = False
     scene_key = None
     quitting = False
+    dry_ready = False
     reconnect_at = None
 
     def start_agx(*, reattach=False):
@@ -123,9 +130,7 @@ def launch(check, resume, warmup_from=()):
             if not quitting and key and key in "rngtacsfO":
                 if operator_ready:
                     try:
-                        sessions["agx"].stdin.write(key.encode("ascii"))
-                        if key != "O":
-                            print(f"[pc] {key!r} sent to AGX SSH; awaiting AGX output.", flush=True)
+                        send_operator_key(sessions["agx"], key)
                     except OSError as exc:
                         operator_ready = False  # EOF below handles the lost SSH session.
                         print(f"[pc] {key!r} could not be sent: {exc}", flush=True)
@@ -161,6 +166,8 @@ def launch(check, resume, warmup_from=()):
                 prompted.add(role)
                 continue
             print(f"[{role}] {line}", flush=True)
+            if check and role == "agx" and line == "[agx] dry robot: no controller and no cameras":
+                dry_ready = True
             if role == "learner" and "agx" not in sessions and "rollout" not in sessions and (
                 f"EnvClient listening for rollout client on 127.0.0.1:{learner_port}" in line
             ):
@@ -173,10 +180,15 @@ def launch(check, resume, warmup_from=()):
                 scene_key = "r" if line.startswith("[agx] waiting for r |") else "n"
                 operator_ready = True
             elif check and role == "learner" and line == "INSERT_LAUNCH_CHECK_OK":
-                print("PASS: AGX -> PC -> server, both camera arrays, state, HOLD and operator label.")
+                print("PASS: simulated AGX, cameras, HOLD, teach O +1/-1, resume and label.")
                 return
-            elif check and role == "learner" and line == "INSERT_CHECK_LABEL":
-                sessions["agx"].stdin.write(b"s")
+            elif check and role == "learner" and line.startswith("INSERT_CHECK_"):
+                keys = {"INSERT_CHECK_GRASP": "gtO", "INSERT_CHECK_OPEN": "O",
+                        "INSERT_CHECK_RESUME": "g", "INSERT_CHECK_LABEL": "s"}.get(line)
+                if not dry_ready or not keys:
+                    raise RuntimeError("Unverified simulated keyboard test")
+                for simulated in keys:
+                    send_operator_key(sessions["agx"], simulated)
     except KeyboardInterrupt:
         print("[pc] Ctrl+C received; stopping the Insert session.", flush=True)
         raise

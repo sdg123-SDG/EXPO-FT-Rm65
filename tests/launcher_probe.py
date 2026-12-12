@@ -27,6 +27,28 @@ def main(port):
             assert obs["image"].shape == obs["wrist_image"].shape == (224, 224, 3)
             assert call("release_policy")["motion_enabled"]
             assert call("step", mode="hold")["action_type"] == "hold"
+            for event, target in (("GRASP", 1), ("OPEN", -1)):
+                print("INSERT_CHECK_" + event, flush=True)
+                for _ in range(40):
+                    obs = call("get_observation")
+                    if not obs["paused"] and not obs["motion_enabled"] and obs["frame_pair"]:
+                        step = call("step", mode="hold", motion_epoch=obs["motion_epoch"],
+                                    frame_pair=obs["frame_pair"])
+                        if step["action_type"] == "human" and step["action"][6] == target:
+                            print(f"Verified simulated human step gripper={target:+d}", flush=True)
+                            break
+                    time.sleep(.05)
+                else:
+                    raise RuntimeError(f"missing teach toggle {target:+d}")
+            print("INSERT_CHECK_RESUME", flush=True)
+            for _ in range(40):
+                obs = call("get_observation")
+                if obs["motion_enabled"]:
+                    break
+                call("step", mode="hold", motion_epoch=obs["motion_epoch"], frame_pair=obs["frame_pair"])
+                time.sleep(.05)
+            else:
+                raise RuntimeError("no return to policy after teaching")
             print("INSERT_CHECK_LABEL", flush=True)
             for _ in range(80):
                 result = call("get_observation")

@@ -44,7 +44,8 @@ class EpisodeControls(unittest.TestCase):
         self.assertEqual([intent for _, intent in arm.gripper_history], [-1.0, 1.0, -1.0])
         self.assertFalse(arm.gripper_confirmed)
 
-    def test_windows_synthetic_key_repeats_do_not_toggle_or_delay_g(self):
+    @staticmethod
+    def _console_queue():
         keys = ConsoleKeys.__new__(ConsoleKeys)
         keys.pressed = set()
         keys.toggle_keys_down = set()
@@ -60,14 +61,21 @@ class EpisodeControls(unittest.TestCase):
             ctypes.cast(count_out, ctypes.POINTER(wintypes.DWORD))[0] = 1
             return True
         keys.count, keys.read = count, read
-        def pair(ch):
+        def pair(ch, *, vk=None, modifiers=0, scan=0, repeat=1):
             for down in (True, False):
                 record = _InputRecord()
                 record.type = 1
-                record.event.key.virtual_key = ord(ch.upper())
+                record.event.key.virtual_key = ord(ch.upper()) if vk is None else vk
                 record.event.key.character = ch
                 record.event.key.down = down
+                record.event.key.modifiers = modifiers
+                record.event.key.scan_code = scan
+                record.event.key.repeat = repeat
                 pending.append(record)
+        return keys, held, pair
+
+    def test_windows_synthetic_key_repeats_do_not_toggle_or_delay_g(self):
+        keys, held, pair = self._console_queue()
 
         held.add(ord("O"))
         pair("o")
@@ -94,6 +102,46 @@ class EpisodeControls(unittest.TestCase):
         self.assertIsNone(keys.next_key())
         pair("T")
         self.assertEqual(keys.next_key(), "t")
+
+    def test_windows_gripper_ime_and_shortcut_handling(self):
+        keys, _, pair = self._console_queue()
+        for ch, vk in (("o", 79), ("O", 79), ("ｏ", 0), ("Ｏ", 79), ("\x00", 79)):
+            with self.subTest(ch=ch, vk=vk):
+                pair(ch, vk=vk)
+                self.assertEqual(keys.next_key(), "O")
+                self.assertIsNone(keys.next_key())
+        for modifier in (1, 2, 4, 8, 6):
+            for ch in ("o", "Ｏ", "\x00"):
+                pair(ch, vk=79, modifiers=modifier)
+                self.assertIsNone(keys.next_key())
+        for ch, vk in (("\x00", 80), ("0", 48), ("p", 80)):
+            pair(ch, vk=vk)
+            self.assertIsNone(keys.next_key())
+
+    def test_windows_two_native_taps_in_backlog_survive_release(self):
+        keys, _, pair = self._console_queue()
+        pair("o", scan=0x18)
+        pair("\x00", vk=79, scan=0x18)
+        pair("g")
+        self.assertEqual([keys.next_key() for _ in range(4)], ["O", "O", "g", None])
+
+    def test_windows_held_gripper_stays_latched_through_release_and_repeat_backlog(self):
+        keys, held, pair = self._console_queue()
+        held.add(79)
+        pair("o", scan=0x18)
+        self.assertEqual(keys.next_key(), "O")
+        self.assertIsNone(keys.next_key())  # synthetic key-up while physically held
+        for _ in range(40):
+            pair("o", scan=0x18)
+        held.clear()  # already released by the time the backlog is read
+        pair("g")
+        self.assertEqual(keys.next_key(), "g")
+        self.assertIsNone(keys.next_key())
+        for first in (dict(scan=0), dict(scan=0x18, repeat=3)):
+            pair("o", **first)
+            pair("o", scan=0x18)
+            self.assertEqual(keys.next_key(), "O")
+            self.assertIsNone(keys.next_key())
 
     def test_raw_ctrl_c_never_becomes_a_gripper_command(self):
         keys = ConsoleKeys.__new__(ConsoleKeys)

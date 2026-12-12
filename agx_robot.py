@@ -23,6 +23,7 @@ from typing import NamedTuple
 import numpy as np
 
 from pico_gripper import PicoGripper
+from scripts.insert_control_log import note, start_log
 from scripts.insert_startup_home import HOME_TOLERANCE_DEG, TARGET_CONTROLLER_DEG
 
 from protocol import (
@@ -279,14 +280,26 @@ class RobotCore:
                 self.link = None
 
     def on_key(self, key):
-        if key == "O":  # Windows operator's teach-only gripper toggle.
+        if key in ("o", "O"):
             with self.command_lock:
-                if self.drag and not self.paused and not self.episode_closed and not self.closing:
-                    current, source = self.grip.toggle_basis(self.gripper)
-                    intent = -current
-                    print(f"[agx] O: {source}={current:+.0f} requested={intent:+.0f}", flush=True)
-                    if not self._set_manual_gripper_unlocked(intent, force_send=self.grip.target is None):
-                        self._fault_unlocked("teach gripper command was not sent")
+                if self.episode_closed or self.closing or self.waiting_reset:
+                    note("[agx] O 未执行，当前没有进行中的回合。")
+                    return
+                if not self.drag or self.paused or not self.stop_confirmed or self.fault:
+                    note(f"[agx] O 未执行，示教未就绪。drag={self.drag} paused={self.paused} "
+                         f"stop_confirmed={self.stop_confirmed} fault={self.fault}")
+                    return
+                current, source = self.grip.toggle_basis(self.gripper)
+                intent = -current
+                pending = self.grip.target is not None
+                sequence = self.grip.sequence
+                note(f"[agx] O: {source}={current:+.0f} requested={intent:+.0f}")
+                if not self._set_manual_gripper_unlocked(intent, force_send=not pending):
+                    self._fault_unlocked("teach gripper command was not sent")
+                elif self.grip.target is not None:
+                    note(f"[agx] O: queued={self.grip.target:+.0f}, waiting for gripper slot")
+                elif pending and self.grip.sequence == sequence:
+                    note(f"[agx] O: previous queued change canceled, keeping {intent:+.0f}")
             return
         key = key.strip().lower()[:1]
         # A key received while the paused heartbeat is still verifying the
@@ -302,10 +315,10 @@ class RobotCore:
                 self.scene_adjusted = True
             print("[agx] scene marked adjusted", flush=True)
             return
-        if key in {"o", "c"}:
+        if key == "c":
             with self.command_lock:
                 if not self.drag:
-                    self._set_manual_gripper_unlocked(-1.0 if key == "o" else 1.0)
+                    self._set_manual_gripper_unlocked(1.0)
             return
         with self.command_lock:
             if key == self.scene_key and self.waiting_reset and not self.ready:
@@ -334,13 +347,14 @@ class RobotCore:
                     self.paused = False
                     self.motion_epoch += 1
                     self.clutch = True
-                    print("[agx] clutch ON", flush=True)
+                    note("[agx] clutch ON")
                 else:
                     print("[agx] pause stays on; stop was not confirmed", flush=True)
             elif key in {"s", "f"} and not self.episode_closed and (self.learner_released or self.scene_ready):
                 self._end_episode_unlocked(key)
 
     def _pause_unlocked(self):
+        note(f"[agx] pause drag={self.drag} epoch={self.motion_epoch}", echo=False)
         self.grip.cancel()
         self.paused = True
         self.clutch = self.replan_hold = False
@@ -358,7 +372,7 @@ class RobotCore:
             self._disconnect_unlocked()
             print("[agx] paused; controller stop unconfirmed, waiting for reconnect", flush=True)
         else:
-            print("[agx] clutch OFF", flush=True)
+            note("[agx] clutch OFF")
 
     def _accept_scene_unlocked(self):
         self._measured_deg_unlocked()
@@ -490,7 +504,7 @@ class RobotCore:
                 if isinstance(exc, ObservationUnavailable):
                     self.observation_issue = dict(time_ns=time.time_ns(), detail=str(exc),
                                                   observation_epoch=epoch, control_epoch=self.motion_epoch)
-                    print(f"[agx] observation unavailable: {self.observation_issue}", flush=True)
+                    note(f"[agx] observation unavailable: {self.observation_issue}")
                 if self.paused or self.episode_closed or epoch != self.motion_epoch:
                     pass  # An in-flight read cannot close or re-arm a later control mode.
                 elif isinstance(exc, ObservationUnavailable) and self.learner_released and self.last_observation is not None:
@@ -678,11 +692,11 @@ class RobotCore:
         # not send a new target while its result remains unconfirmed.
         if self.slow_stop_acknowledged is not None or not self._hold_current_pose_unlocked():
             self.fault = self.fault or "episode hold was not confirmed"
-        print("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked", flush=True)
+        note("[agx] episode label " + ("SUCCESS" if key == "s" else "FAILURE") + "; policy motion revoked")
 
     def _fault_unlocked(self, reason, *, hold_position=False):
         self.grip.cancel()
-        print(f"[agx] motion disabled: {reason}", flush=True)
+        note(f"[agx] motion disabled: {reason}")
         self.motion_epoch += 1
         self.paused = False
         self.fault = str(reason)
@@ -972,7 +986,7 @@ class RobotCore:
             sent = self.grip.service(lambda payload: _send_gripper_command(self.link, payload))
         except Exception as exc:
             self.grip.cancel()
-            print(f"[agx] gripper command was not sent: {exc}", flush=True)
+            note(f"[agx] gripper command was not sent: {exc}")
             return False
         if sent is not None:
             # Only wire commands belong in the time-aligned replay, never an
@@ -1039,8 +1053,8 @@ class RobotCore:
                 # Retain the entry observation for the first tap even if the
                 # operator spends some time positioning the arm first.
                 self.grip.entry_basis = current
-            print(f"[agx] drag teach ON: move the arm by hand | {source}={current:+.0f}, "
-                  f"next O={-current:+.0f}", flush=True)
+            note(f"[agx] drag teach ON: move the arm by hand | {source}={current:+.0f}, "
+                 f"next O={-current:+.0f} jaw={self.grip.opening()}")
 
     def _finish_drag_unlocked(self):
         self.grip.handover()
@@ -1048,7 +1062,7 @@ class RobotCore:
         self._stop_drag_unlocked(required=True)
         self.drag = self.paused = self.clutch = False
         self.replan_hold = True
-        print("[agx] drag teach OFF, holding until a new policy chunk", flush=True)
+        note("[agx] drag teach OFF, holding until a new policy chunk")
 
     def _start_drag_unlocked(self):
         if self.dry:
@@ -1137,10 +1151,13 @@ class _Camera:
 
 def _handle_operator_key(robot, key):
     """Keep the keyboard thread alive if drag-teach or a stop RPC raises."""
+    if key in ("o", "O", "g", "t", "s", "f", "r", "n"):
+        note(f"[agx] received key={key} epoch={robot.motion_epoch} drag={robot.drag} "
+             f"paused={robot.paused} steps={robot.recorded_steps}", echo=False)
     try:
         robot.on_key(key)
     except Exception as exc:
-        print(f"[agx] operator key failed: {exc}", flush=True)
+        note(f"[agx] operator key failed: {exc}")
         try:
             robot.revoke(f"operator key failed: {exc}")
         except Exception as revoke_exc:
@@ -1166,6 +1183,7 @@ def _keyboard(robot):
                 return
             for key in data.decode("ascii", errors="ignore"):
                 if key in {"q", "!", "\x03"}:
+                    note(f"[agx] exit key={key!r} label={robot.latch} steps={robot.recorded_steps}", echo=False)
                     if key == "q":
                         # The learner requests reset only after it has saved this label's replay.
                         with robot.command_lock:
@@ -1414,7 +1432,9 @@ def main():
     parser.add_argument("--dry-robot", action="store_true")
     parser.add_argument("--reattach", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    start_log(Path(__file__).resolve().parent, args.dry_robot)
     def hangup(signum, frame):
+        note(f"[agx] hangup signal={signum}", echo=False)
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGHUP, hangup)

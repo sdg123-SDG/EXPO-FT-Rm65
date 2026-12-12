@@ -8,6 +8,8 @@ ENABLE_QUICK_EDIT_MODE = 0x0040
 ENABLE_EXTENDED_FLAGS = 0x0080
 ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200
 CTRL_PRESSED = 0x0004 | 0x0008
+ALT_PRESSED = 0x0001 | 0x0002
+VK_O = ord("O")
 
 
 class _KeyEvent(ct.Structure):
@@ -38,6 +40,7 @@ class ConsoleKeys:
         self.key_state.restype = ct.c_short
         self.pressed = set()
         self.toggle_keys_down = set()
+        self._o_scan = None
         get_mode = kernel.GetConsoleMode
         get_mode.argtypes = (wt.HANDLE, ct.POINTER(wt.DWORD))
         self.set_mode = kernel.SetConsoleMode
@@ -66,16 +69,34 @@ class ConsoleKeys:
         vk = event.virtual_key
         if not event.down:
             self.pressed.discard(vk)
+            if vk == VK_O and VK_O in self.toggle_keys_down:
+                # A matched native release can rearm O before the queue drains.
+                # Some terminals synthesize up/down pairs while still held.
+                # Missing scan codes, repeats or an up while physically down
+                # keep the latch until the queue is empty and O is released.
+                if (self._o_scan and event.scan_code == self._o_scan and event.repeat == 1
+                        and not self.key_state(VK_O) & 0x8000):
+                    self.toggle_keys_down.discard(VK_O)
+                self._o_scan = None
             return None
         if event.character == "\x03" or (vk == ord("C") and event.modifiers & CTRL_PRESSED):
             return "\x03"
         key = event.character.lower()
-        if key in ("o", "g", "t"):
+        if key in ("o", "ｏ") or (key == "\x00" and vk == VK_O):
+            if event.modifiers & (CTRL_PRESSED | ALT_PRESSED):
+                return None
+            if VK_O in self.toggle_keys_down:
+                self._o_scan = None  # autokey or a synthetic repeat
+                return None
+            self._o_scan = event.scan_code if vk == VK_O and event.repeat == 1 else None
+            self.toggle_keys_down.add(VK_O)
+            return "O"
+        if key in ("g", "t"):
             physical_key = ord(key.upper())
             if physical_key in self.toggle_keys_down:
                 return None
             self.toggle_keys_down.add(physical_key)
-            return "O" if key == "o" else key
+            return key
         if key not in "rnacsfq" or vk in self.pressed:
             return None
         self.pressed.add(vk)

@@ -7,6 +7,8 @@ and serializes these methods with command_lock. No second socket or reader.
 import math
 import time
 
+from scripts.insert_control_log import note
+
 
 GRIPPER_ACK_WAIT_S = .15
 GRIPPER_MIN_GAP_S = .15
@@ -60,6 +62,7 @@ class PicoGripper:
     def expire(self, now):
         if self.inflight and now - self.last_send_at >= GRIPPER_ACK_WAIT_S:
             self.inflight = False
+            note(f"[gripper #{self.sequence}] no matched ACK within 150 ms", echo=False)
             # PICO observed generic ACKs 0.3-0.9 s after a force command.
             # Keep these out of the next command's short ACK window.
             self.unresolved[packet(self.last_sent)["command"]] = self.last_send_at
@@ -82,8 +85,8 @@ class PicoGripper:
         self.inflight = True
         self.resend = not retry and intent == -1
         self.ack = self.feedback = None
-        print(f"[gripper #{self.sequence}] sent={intent:+.0f} retry={retry} "
-              f"mono={self.last_send_at:.3f} jaw=unknown", flush=True)
+        note(f"[gripper #{self.sequence}] sent={intent:+.0f} retry={retry} "
+             f"mono={self.last_send_at:.3f} jaw=unknown")
         return intent
 
     def receive(self, msg):
@@ -106,7 +109,7 @@ class PicoGripper:
                         for old, stamp in self.unresolved.items())
         if (not self.inflight or ambiguous or type(msg.get("state")) is not bool
                 or (not generic and name != packet(self.last_sent)["command"])):
-            print(f"[gripper] unmatched reply {msg!r}", flush=True)
+            note(f"[gripper] unmatched reply {msg!r}")
             return
         self.inflight = False
         self.ack = msg["state"]
@@ -114,7 +117,7 @@ class PicoGripper:
             self.resend = False
         else:
             print(f"[gripper #{self.sequence}] rejected; check the jaw before continuing", flush=True)
-        print(f"[gripper #{self.sequence}] controller accepted={self.ack}", flush=True)
+        note(f"[gripper #{self.sequence}] controller accepted={self.ack}")
 
     def opening(self):
         if self.feedback is not None and time.monotonic() - self.feedback[0] <= FEEDBACK_MAX_AGE_S:
