@@ -22,8 +22,9 @@ cd "$E"
 exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --config_task="$ROOT/configs/insert_real.py" \
   --dataset_path="$D/data/hf_lerobot/local/insert_gripper_direction" \
-  --num_data=0 \
+  --num_data=15 \
   --config=configs/model/expo_ft_pi_config.py \
+  --config.edit_scale=0.02 \
   --config.pi05_config_name=expo_pi05_insert_gripper_direction_lora \
   --config.pi05_weight_loader_path="$SFT/params" \
   --config.pi05_assets_dir="$SFT/assets" \
@@ -36,7 +37,7 @@ exec "$D/.venv/bin/python" -u "$ROOT/train_insert_real.py" \
   --fsdp_devices=1 \
   --replan_steps=8 \
   --update_type=episode \
-  --num_updates=3 \
+  --num_updates=6 \
   --offline_ratio=0 \
   --batch_size=64 \
   --utd_ratio=20 \

@@ -68,9 +68,8 @@ def launch(check, resume, warmup_from=()):
                    else "exec bash scripts/train_online_insert.sh")
     if resume:
         learner_cmd += " --resume --run_name=" + shlex.quote(resume)
-    elif not check:
-        sources = warmup_from or ("insert_warmup_10",)
-        learner_cmd += " --warmup_from=" + shlex.quote(",".join(sources))
+    elif not check and warmup_from:
+        learner_cmd += " --warmup_from=" + shlex.quote(",".join(warmup_from))
     agx_cmd = (f"cd {AGX_ROOT} && export INSERT_SESSION_ID={secrets.token_hex(16)} PYTHONPATH=/usr/lib/python3/dist-packages"
                f'${{PYTHONPATH:+:$PYTHONPATH}} && exec {AGX_PYTHON} -u agx_robot.py'
                f" --host 127.0.0.1 --port {arm_port}")
@@ -84,6 +83,7 @@ def launch(check, resume, warmup_from=()):
     prompted = set()
     arm_ready = False
     operator_ready = False
+    scene_key = None
     quitting = False
     reconnect_at = None
 
@@ -113,7 +113,14 @@ def launch(check, resume, warmup_from=()):
             elif key == "\x03" or (key == "q" and not arm_ready):
                 print("[pc] Stopping the Insert session.", flush=True)
                 return
-            if not quitting and key and key in "rgtacsfO":
+            # Only the current AGX scene prompt may consume a start key.
+            # Drop stray keys locally, including their SSH status messages.
+            if key in {"r", "n"}:
+                if key != scene_key:
+                    key = None
+                else:
+                    scene_key = None
+            if not quitting and key and key in "rngtacsfO":
                 if operator_ready:
                     try:
                         sessions["agx"].stdin.write(key.encode("ascii"))
@@ -139,6 +146,7 @@ def launch(check, resume, warmup_from=()):
                     sessions.pop("agx").stdin.close()
                     prompted.discard("agx")
                     operator_ready = arm_ready = False
+                    scene_key = None
                     reconnect_at = time.monotonic() + 3
                     print(f"AGX session lost (exit {status}); learner stays up. Reconnecting...", flush=True)
                     continue
@@ -161,7 +169,8 @@ def launch(check, resume, warmup_from=()):
                 arm_ready = True
                 if "rollout" not in sessions:
                     sessions["rollout"] = ssh_session("rollout", [], SERVER, with_token(rollout_cmd), events)
-            elif role == "agx" and line.startswith("[agx] waiting for r |"):
+            elif role == "agx" and line.startswith(("[agx] waiting for r |", "[agx] waiting for n |")):
+                scene_key = "r" if line.startswith("[agx] waiting for r |") else "n"
                 operator_ready = True
             elif check and role == "learner" and line == "INSERT_LAUNCH_CHECK_OK":
                 print("PASS: AGX -> PC -> server, both camera arrays, state, HOLD and operator label.")

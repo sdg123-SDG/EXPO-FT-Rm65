@@ -70,13 +70,13 @@ class ConsoleKeys:
         if event.character == "\x03" or (vk == ord("C") and event.modifiers & CTRL_PRESSED):
             return "\x03"
         key = event.character.lower()
-        if key in ("o", "g"):
+        if key in ("o", "g", "t"):
             physical_key = ord(key.upper())
             if physical_key in self.toggle_keys_down:
                 return None
             self.toggle_keys_down.add(physical_key)
-            return "O" if key == "o" else "g"
-        if key not in "rgtaocsfq" or vk in self.pressed:
+            return "O" if key == "o" else key
+        if key not in "rnacsfq" or vk in self.pressed:
             return None
         self.pressed.add(vk)
         return key

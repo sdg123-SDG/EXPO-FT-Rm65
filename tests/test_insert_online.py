@@ -174,6 +174,11 @@ def test_hold_pause_teach_and_label():
         assert human["action"][0] > before["state"][0] + np.deg2rad(0.2)
         send_frame(sock, {"op": "operator", "key": "t"})
         recv_frame(sock)
+        send_frame(sock, {"op": "observe"})
+        still_teaching, _ = recv_frame(sock)
+        assert not still_teaching["motion_enabled"] and still_teaching["motion_epoch"] == before["motion_epoch"]
+        send_frame(sock, {"op": "operator", "key": "g"})
+        recv_frame(sock)
         send_observed_step(sock, {"op": "step", "mode": "policy", "action": [0.2, -0.4, 0.1, 0.2, -1.5, 0.3, 1.0]})
         blocked, _ = recv_frame(sock)
         assert blocked["action_type"] == "hold"
@@ -368,12 +373,18 @@ def test_stop_and_gripper_must_be_accepted():
 
     gripper = RobotCore(dry=False)
     gripper.link = Link(None, None)
-    assert gripper._set_gripper_unlocked(1.0) is True
+    gripper._measured_deg_unlocked = lambda: gripper._q_deg.copy()
+    gripper._send_joints_unlocked = Mock()
+    policy_action = [0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]
+    assert gripper._execute_policy_unlocked(policy_action)[6] == 1.0
     assert gripper.gripper == 1.0 and gripper.gripper_confirmed is True
     assert gripper.link.gripper_payloads[-1] == {
-        "command": "set_gripper_position", "position": 1, "block": False,
+        "command": "set_gripper_pick_on", "speed": 500, "force": 500, "block": False,
     }
-    assert gripper._set_gripper_unlocked(-1.0) is True
+    assert gripper._set_gripper_unlocked(1.0) is True
+    assert len(gripper.link.gripper_payloads) == 1
+    policy_action[6] = -1.0
+    assert gripper._execute_policy_unlocked(policy_action)[6] == -1.0
     assert gripper.gripper == -1.0
     assert gripper.link.gripper_payloads[-1] == {
         "command": "set_gripper_position", "position": 1000, "block": False,
@@ -381,9 +392,10 @@ def test_stop_and_gripper_must_be_accepted():
     gripper.gripper = -1.0
     gripper.gripper_confirmed = False
     gripper.link.gripper_reply = "fail"
-    gripper._measured_deg_unlocked = lambda: gripper._q_deg.copy()
-    assert gripper._execute_policy_unlocked([0.2, -0.2, 0.1, 0.0, -1.0, 0.2, 1.0]) is None
-    assert gripper.link.sent == []
+    gripper._send_joints_unlocked.reset_mock()
+    policy_action[6] = 1.0
+    assert gripper._execute_policy_unlocked(policy_action) is None
+    gripper._send_joints_unlocked.assert_not_called()
 
 
 def test_faults_are_not_task_failures_and_keys_survive():
@@ -407,7 +419,7 @@ def test_faults_are_not_task_failures_and_keys_survive():
     assert header["device_fault"] is True and header["done"] is True and header["success"] is False
 
     class Boom(RobotCore):
-        def _toggle_drag(self):
+        def _enter_drag(self):
             raise RuntimeError("drag teach failed")
 
     boom = Boom(dry=True)

@@ -35,6 +35,120 @@ class MeasuredHold(unittest.TestCase):
     def commands(self):
         return [call.args[0] for call in self.arm.link.rpc.call_args_list]
 
+    def idle(self, joints):
+        return {"state": "arm_current_trajectory", "type": "none",
+                "data": np.rint(joints * 1000).astype(int).tolist()}
+
+    def test_pause_then_teach_uses_settled_pose_not_pre_braking_pose(self):
+        for delta in (0.054, 0.062, 0.101):
+            with self.subTest(delta=delta):
+                arm = self.arm
+                arm.link.reset_mock()
+                arm.held_degrees = None
+                arm.clutch = True
+                arm.replan_hold = False
+                stopped = self.joints.copy()
+                stopped[1] += delta
+                arm._measured_deg_unlocked.side_effect = [self.joints] + [stopped] * 20
+                arm.link.rpc.side_effect = [
+                    {"command": "movej", "receive_state": True}, self.idle(stopped),
+                    {"command": "start_drag_teach", "drag_teach": True},
+                    self.idle(stopped),
+                ]
+                arm.link.recv_json.return_value = {"command": "stop_drag_teach", "drag_teach": True}
+                arm.on_key("g")
+                self.assertTrue(arm.paused and arm.stop_confirmed)
+                np.testing.assert_allclose(arm.held_degrees, stopped)
+                for _ in range(20):
+                    arm.on_key("t")
+                self.assertTrue(arm.drag and not arm.clutch)
+                arm.on_key("g")
+                self.assertTrue(arm.replan_hold and not arm.drag and not arm.clutch)
+                self.assertEqual([p["command"] for p in self.commands()],
+                                 ["movej", "get_arm_current_trajectory", "start_drag_teach", "stop_drag_teach"])
+                arm.link.recv_json.assert_called_once()
+
+    def test_drift_between_pause_and_teach_requires_current_idle_feedback(self):
+        arm = self.arm
+        arm.on_key("g")
+        self.joints[2] += 0.101
+        arm.link.rpc.side_effect = [self.idle(self.joints), {"command": "start_drag_teach", "drag_teach": True}]
+        arm.on_key("t")
+        self.assertTrue(arm.drag and not arm.clutch)
+        self.assertEqual([p["command"] for p in self.commands()],
+                         ["movej", "get_arm_current_trajectory", "start_drag_teach"])
+
+    def test_lost_stop_reply_with_interleaved_feedback_and_settling(self):
+        arm = self.arm
+        arm.slow_stop_acknowledged = False
+        arm.clutch = arm.stop_confirmed = False
+        arm.paused = True
+        old = self.joints.copy()
+        old[3] -= 0.153
+        arm.link.rpc.side_effect = [
+            {"command": "set_gripper", "state": True}, self.idle(old), self.idle(self.joints)]
+        arm.link.recv_json.side_effect = [self.idle(old), {"command": "stop_drag_teach", "drag_teach": True}]
+        arm._prepare_controller_unlocked()
+        self.assertTrue(arm.paused and arm.stop_confirmed)
+        self.assertFalse(arm.drag or arm.clutch or arm._motion_enabled_unlocked())
+        np.testing.assert_allclose(arm.held_degrees, self.joints)
+        self.assertEqual([p["command"] for p in self.commands()],
+                         ["get_arm_current_trajectory", "stop_drag_teach", "get_arm_current_trajectory"])
+
+    def test_hold_discrepancy_cannot_hide_busy_inconsistent_or_invalid_planner(self):
+        reference = self.joints.copy()
+        reference[1] += 0.062
+        for reply in (dict(self.idle(self.joints), type="movej"), self.idle(reference),
+                      self.idle([200.0] * 6), self.idle([0.0]), dict(self.idle(self.joints), arm_err=1)):
+            with self.subTest(reply=reply):
+                self.arm.held_degrees = reference
+                self.arm.link.rpc.return_value = reply
+                self.assertFalse(self.arm._hold_current_pose_unlocked())
+                self.assertFalse(self.arm.stop_confirmed or self.arm._motion_enabled_unlocked())
+        self.assertTrue(all(p["command"] == "get_arm_current_trajectory" for p in self.commands()))
+
+    def test_stale_or_out_of_range_feedback_cannot_confirm_hold(self):
+        with patch("agx_robot.time.monotonic_ns", side_effect=[0, 301_000_000]):
+            self.assertFalse(self.arm._hold_current_pose_unlocked())
+        self.joints[0] = 200
+        self.assertFalse(self.arm._hold_current_pose_unlocked())
+        self.assertFalse(self.arm.stop_confirmed)
+        self.arm.link.rpc.assert_not_called()
+
+    def test_large_uncommanded_jump_cannot_be_accepted_as_a_settling_offset(self):
+        self.arm.held_degrees = self.joints.copy()
+        self.joints[0] += 10
+        self.arm.link.rpc.return_value = self.idle(self.joints)
+        self.assertFalse(self.arm._hold_current_pose_unlocked())
+        self.assertFalse(self.arm.stop_confirmed)
+        self.arm.link.rpc.assert_not_called()
+
+    def test_gripper_completion_is_not_a_joint_hold_ack(self):
+        self.arm.link.rpc.return_value = {"state": "current_trajectory_state", "device": 1, "trajectory_state": True}
+        self.arm.link.recv_json.side_effect = TimeoutError("no joint response")
+        self.assertFalse(self.arm._hold_current_pose_unlocked())
+        self.arm.link.recv_json.assert_called_once()
+        self.assertFalse(self.arm.stop_confirmed)
+
+    def test_drag_ack_must_match_and_cannot_override_explicit_rejection(self):
+        arm = self.arm
+        arm.link.rpc.return_value = self.idle(self.joints)
+        arm.link.recv_json.side_effect = [
+            {"command": "stop_drag_teach", "drag_teach": True},
+            {"command": "start_drag_teach", "drag_teach": True},
+            {"command": "stop_drag_teach", "drag_teach": False},
+            {"command": "stop_drag_teach", "drag_teach": True},
+        ]
+        arm._start_drag_unlocked()
+        with self.assertRaisesRegex(RuntimeError, "stop_drag_teach was not confirmed"):
+            arm._stop_drag_unlocked(required=True)
+        self.assertEqual(arm.link.recv_json.call_count, 3)
+        arm.link.recv_json.side_effect = TimeoutError("no reply")
+        with self.assertRaises(TimeoutError):
+            arm._stop_drag_unlocked(required=True)
+        self.assertEqual([p["command"] for p in self.commands()],
+                         ["start_drag_teach", "stop_drag_teach", "stop_drag_teach"])
+
     def test_failure_followed_by_reset(self):
         self.arm.on_key("f")
         self.assertEqual(self.arm.latch, "f")
@@ -82,6 +196,89 @@ class MeasuredHold(unittest.TestCase):
         self.assertFalse(self.arm.clutch or self.arm.stop_confirmed)
         self.assertIsNone(self.arm.link)
         link.rpc.assert_not_called()
+
+    def test_teach_precheck_timeout_waits_for_stop_then_fresh_operator_key(self):
+        arm = self.arm
+        arm.recorded_steps = 50
+        arm.last_observation = (np.zeros(7), {}, b"cached")
+        arm.on_key("g")
+        epoch = arm.motion_epoch
+        arm.link.rpc.side_effect = [
+            {"command": "set_arm_slow_stop", "arm_slow_stop": True},
+            {"command": "start_drag_teach", "drag_teach": True},
+            {"command": "stop_drag_teach", "drag_teach": True},
+        ]
+        with patch.object(arm, "_verify_hold_unlocked", side_effect=TimeoutError("joint feedback did not settle")):
+            arm.on_key("t")
+        self.assertTrue(arm.paused)
+        self.assertFalse(arm.stop_confirmed or arm.drag or arm.clutch or arm.episode_closed)
+        self.assertTrue(arm.slow_stop_acknowledged)
+        for key in "rtg":
+            arm.on_key(key)
+        self.assertEqual(arm.step(None, "policy", epoch)[1], "hold")
+        for _ in range(2):
+            header, _ = arm.observe()
+            self.assertTrue(header["paused"] and header["stop_confirmed"])
+            self.assertFalse(header["done"] or header["device_fault"] or header["motion_enabled"])
+        self.assertEqual(arm.recorded_steps, 50)
+        self.assertEqual([p["command"] for p in self.commands()], ["movej", "set_arm_slow_stop"])
+        arm.on_key("t")
+        self.assertTrue(arm.drag)
+        arm.on_key("g")
+        self.assertTrue(arm.replan_hold)
+        self.assertFalse(arm.clutch or arm.drag or arm.episode_closed)
+        self.assertEqual(arm.step(None, "hold", arm.motion_epoch)[1], "hold")
+        self.assertTrue(arm._motion_enabled_unlocked())
+
+    def test_missing_teach_stop_ack_requires_idle_and_fresh_feedback(self):
+        arm = self.arm
+        arm.last_observation = (np.zeros(7), {}, b"cached")
+        arm.on_key("g")
+        old = arm.link
+        old.rpc.side_effect = TimeoutError("timed out")
+        with patch.object(arm, "_verify_hold_unlocked", side_effect=TimeoutError("joint feedback did not settle")):
+            arm.on_key("t")
+        self.assertFalse(arm.slow_stop_acknowledged)
+        self.assertIsNone(arm.link)
+        busy = Mock()
+        busy.rpc.return_value = {"state": "arm_current_trajectory", "type": "movej"}
+        idle = Mock()
+        idle.rpc.side_effect = [
+            {"state": "arm_current_trajectory", "type": "none",
+             "data": np.rint(self.joints * 1000).astype(int).tolist()},
+            {"command": "stop_drag_teach", "drag_teach": True},
+            {"command": "start_drag_teach", "drag_teach": True},
+        ]
+        with patch.object(arm, "_connect_controller", side_effect=[busy, idle]):
+            for confirmed in (False, True):
+                arm.next_probe = 0
+                header, _ = arm.observe()
+                self.assertTrue(header["paused"] and header["observation_cached"])
+                self.assertEqual(header["stop_confirmed"], confirmed)
+                self.assertFalse(header["done"] or header["device_fault"] or header["motion_enabled"])
+                if not confirmed:
+                    for key in "gtr":
+                        arm.on_key(key)
+                    self.assertFalse(arm.drag or arm.clutch)
+        self.assertEqual([c.args[0]["command"] for c in old.rpc.call_args_list], ["movej", "set_arm_slow_stop"])
+        busy.rpc.assert_called_once_with({"command": "get_arm_current_trajectory"}, timeout_s=1.0)
+        self.assertFalse(arm.drag or arm.clutch)
+        arm.on_key("t")
+        self.assertTrue(arm.drag and not arm.episode_closed)
+        self.assertEqual([p["command"] for p in self.commands()],
+                         ["get_arm_current_trajectory", "stop_drag_teach", "start_drag_teach"])
+
+    def test_label_during_teach_stop_wait_never_sends_another_target(self):
+        arm = self.arm
+        arm.on_key("g")
+        arm.link.rpc.return_value = {"command": "set_arm_slow_stop", "arm_slow_stop": True}
+        with patch.object(arm, "_verify_hold_unlocked", side_effect=TimeoutError("joint feedback did not settle")):
+            arm.on_key("t")
+        arm.on_key("f")
+        header, _ = arm.observe()
+        self.assertTrue(header["done"])
+        self.assertFalse(header["device_fault"] or header["success"] or header["motion_enabled"])
+        self.assertEqual([p["command"] for p in self.commands()], ["movej", "set_arm_slow_stop"])
 
     def test_quit_after_teaching_holds_the_new_pose(self):
         def reply(payload, **kwargs):
@@ -166,6 +363,54 @@ class MeasuredHold(unittest.TestCase):
             with self.assertRaises(ValueError):
                 send({"command": "set_arm_stop"})
         wire.sendall.assert_not_called()
+
+    def test_malformed_controller_replies_only_retry_joint_reads(self):
+        try:
+            from insert_controller_link import InsertControllerLink
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"real", "real.json_link"}:
+                raise
+            self.skipTest("AGX controller SDK is not installed")
+        from replay_joint_commands import MemorySocket
+
+        class NoisyWire(MemorySocket):
+            def __init__(self, replies):
+                super().__init__()
+                self.replies = iter(replies)
+
+            def sendall(self, wire):
+                payload = json.loads(wire)
+                self.sent.append(payload)
+                if payload["command"] in {"get_current_arm_state", "stop_drag_teach"}:
+                    self.reply = next(self.replies)
+
+            def recv(self, size):
+                if not self.reply:
+                    raise TimeoutError("no further reply")
+                return super().recv(size)
+
+        malformed = b'{"state":"current_arm_state",\r\n'
+        feedback = {"state": "current_arm_state", "arm_state": {
+            "joint": [13000, -32123, 43456, 500, -70250, 12000], "pose": [0] * 6,
+        }}
+        state_reply = json.dumps(feedback).encode() + b"\r\n"
+        stop_reply = b'{"command":"stop_drag_teach","drag_teach":true}\r\n'
+        trajectory = json.dumps(self.idle(self.joints)).encode() + b"\r\n"
+        wire = NoisyWire([malformed, state_reply, malformed + trajectory + stop_reply, malformed])
+        self.arm.link = InsertControllerLink(wire)
+        self.arm._measured_deg_unlocked = RobotCore._measured_deg_unlocked.__get__(self.arm)
+        action = np.r_[np.deg2rad(self.joints), 1.0]
+        executed, mode = self.arm.step(action, "policy")
+        self.assertEqual(mode, "policy")
+        self.assertEqual(executed[6], 1.0)
+        self.assertIsNone(self.arm.fault)
+        self.arm._stop_drag_unlocked(required=True)
+        with self.assertRaises(TimeoutError):
+            self.arm._stop_drag_unlocked(required=True)
+        self.assertEqual([p["command"] for p in wire.sent], [
+            "get_current_arm_state", "get_current_arm_state", "set_gripper_pick_on", "movej_canfd",
+            "stop_drag_teach", "stop_drag_teach",
+        ])
 
     def test_agx_sdk_wire_roundtrip(self):
         try:

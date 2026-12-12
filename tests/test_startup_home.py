@@ -113,6 +113,73 @@ class StartupRouting(unittest.TestCase):
                 robot, popen = self.start(dry=dry, reattach=reattach)
                 popen.assert_not_called()
                 self.assertFalse(robot.home_hold_pending)
+                if reattach:
+                    self.assertEqual(robot.scene_key, "n")
+
+    def test_r_is_disarmed_even_after_label_or_fault_reset(self):
+        for end in ("s", "f", "fault"):
+            with self.subTest(end=end):
+                robot = RobotCore(dry=False)
+                robot.link = Mock()
+                robot.link.rpc.return_value = {"command": "set_arm_slow_stop", "arm_slow_stop": True}
+                robot._prepare_controller_unlocked = Mock()
+                robot._measured_deg_unlocked = Mock(return_value=robot._q_deg)
+                robot._set_gripper_unlocked = Mock(return_value=True)
+                robot._hold_current_pose_unlocked = Mock(return_value=True)
+                robot.observe = Mock(return_value=({"device_fault": False}, b""))
+                def first():
+                    if robot.waiting_reset and not robot.ready:
+                        robot.on_key("n")
+                        self.assertFalse(robot.ready)
+                        robot.on_key("r")
+                robot.reset(first)
+                robot.release_learner()
+                if end == "fault":
+                    robot.revoke("lost reply")
+                else:
+                    robot.on_key(end)
+                def next_scene():
+                    if robot.waiting_reset and not robot.ready:
+                        for key in "rrgt":
+                            robot.on_key(key)
+                        self.assertFalse(robot.ready or robot.clutch or robot.drag)
+                        robot._set_gripper_unlocked.assert_called_once()
+                        robot.on_key("n")
+                with patch("builtins.print") as output:
+                    robot.reset(next_scene)
+                transcript = str(output.call_args_list)
+                self.assertNotIn("waiting for r", transcript)
+                self.assertNotIn("按 r", transcript)
+                self.assertIn("waiting for n", transcript)
+                self.assertFalse(robot.clutch or robot.learner_released)
+                self.assertEqual(robot._set_gripper_unlocked.call_count, 2)
+
+    def test_windows_discards_unprompted_scene_keys_silently(self):
+        events = [
+            (None, "learner", "EnvClient listening for rollout client on 127.0.0.1:18120"),
+            ("r", "agx", "[agx] listening on 127.0.0.1:18112"),
+            ("n", "agx", "[agx] waiting for r | ready"),
+            ("r", "agx", "scene accepted"),
+            ("r", "agx", "clutch OFF"),
+            ("t", "agx", "teach"),
+            ("r", "agx", "teach"),
+            ("g", "agx", "replan"),
+            ("n", "agx", "[agx] waiting for n | ready"),
+            ("r", "agx", "still waiting"),
+            ("n", "agx", "scene accepted"),
+            ("n", "learner", None),
+        ]
+        sessions = {role: Mock() for role in ("agx", "learner", "rollout")}
+        sessions["learner"].wait.return_value = 0
+        with patch.object(launcher.os, "name", "nt"), patch.object(launcher.sys.stdin, "isatty", return_value=True), \
+                patch.object(launcher, "read_key", side_effect=[k for k, _, _ in events]), \
+                patch.object(launcher.queue, "Queue") as q, patch("builtins.print") as output, \
+                patch.object(launcher, "ssh_session", side_effect=lambda role, *args: sessions[role]):
+            q.return_value.get.side_effect = [(role, line) for _, role, line in events]
+            launcher.launch(False, "saved_run")
+        writes = [call.args[0] for call in sessions["agx"].stdin.write.call_args_list]
+        self.assertEqual(writes, [b"r", b"t", b"g", b"n"])
+        self.assertEqual(sum("'r'" in str(call.args[0]) for call in output.call_args_list), 1)
 
     def test_failed_worker_blocks_rollout(self):
         with self.assertRaisesRegex(RuntimeError, "rollout disabled"):

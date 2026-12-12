@@ -154,7 +154,7 @@ class Recovery(unittest.TestCase):
                          daemon=True).start()
         env, _ = client.create_env({})
         try:
-            def reset_with_confirmation(*, disconnected=False):
+            def reset_with_confirmation(*, initial=False, disconnected=False):
                 writes = list(robot.writes)
                 result = []
                 worker = threading.Thread(target=lambda: result.append(client.reset(env)), daemon=True)
@@ -171,14 +171,17 @@ class Recovery(unittest.TestCase):
                 self.assertTrue(robot.waiting_reset)
                 self.assertEqual(writes, robot.writes)
                 self.assertFalse(robot.clutch)
-                robot.on_key("r")
+                robot.on_key("n" if initial else "r")
+                self.assertFalse(robot.ready or robot.clutch)
+                self.assertEqual(writes, robot.writes)
+                robot.on_key("r" if initial else "n")
                 worker.join(5)
                 self.assertEqual(len(result), 1)
                 self.assertFalse(robot.clutch)
                 self.assertTrue(client.release_policy(env)["motion_enabled"])
                 client.get_observation(env)
 
-            reset_with_confirmation()
+            reset_with_confirmation(initial=True)
             receipts = []
             with tempfile.TemporaryDirectory() as directory:
                 writer = EpisodeSink(Mock(), threading.Lock(), None, directory, None, save_buffer=True,
@@ -226,6 +229,23 @@ class Recovery(unittest.TestCase):
 
             robot.on_key("g")
             client.get_observation(env)
+            # Reproduce the field failure before teach starts, including
+            # the lost slow-stop ACK. The same episode must stay open.
+            before = list(robot.writes)
+            step_number = robot.recorded_steps
+            with patch.object(robot, "_verify_hold_unlocked", side_effect=TimeoutError("joint feedback did not settle")), \
+                    patch.object(robot, "_send_slow_stop_unlocked", side_effect=TimeoutError("timed out")) as stop:
+                robot.on_key("t")
+                stop.assert_called_once()
+            for key in "rgt":
+                robot.on_key(key)
+            robot.next_probe = 0
+            client.get_observation(env)
+            self.assertTrue(client.paused and robot.stop_confirmed)
+            self.assertFalse(client.device_fault or client.motion_enabled or client.get_info_for_step(env)[0])
+            self.assertFalse(robot.drag or robot.waiting_reset or robot.episode_closed)
+            self.assertEqual(robot.writes, before)
+            self.assertEqual(robot.recorded_steps, step_number)
             robot.on_key("t")
             self.assertEqual(client.step(env, [], mode="hold")[1], "hold")  # previous pause epoch
             client.get_observation(env)

@@ -38,6 +38,7 @@ class ArmClient:
         self.port = port
         self.sock = None
         self.last_observation = None
+        self.pending_observation = None
 
     def connect(self):
         self.close()
@@ -46,6 +47,7 @@ class ArmClient:
         self.sock = sock
 
     def close(self):
+        self.pending_observation = None
         if self.sock is not None:
             try:
                 self.sock.close()
@@ -64,6 +66,16 @@ class ArmClient:
         header, payload = recv_frame(self.sock)
         if header.get("status") == "error":
             raise RuntimeError(header.get("message", op))
+        previous_pending, self.pending_observation = self.pending_observation, None
+        if op == "observe" and header.get("images_follow_step"):
+            self.pending_observation = header
+        elif op == "step" and previous_pending is not None and header.get("action_type") == CONTROL_POLICY:
+            receipt = header.get("step_receipt")
+            if not receipt or previous_pending["frame_pair"] != [receipt["image_ns"], receipt["wrist_ns"]]:
+                raise RuntimeError("deferred camera pair does not match the executed step")
+            if not payload:
+                raise RuntimeError("missing deferred camera pixels")
+            self.last_observation = (previous_pending, payload)
         if header.get("status") == "no_observation" and self.last_observation is not None:
             previous, payload = self.last_observation
             header = {**previous, **header}
@@ -134,7 +146,8 @@ def handle(request, arm):
             if np.max(np.abs(action[:6])) < 1e-8:
                 raise ValueError("refusing an all-zero joint target")
             header, _payload = arm.call("step", mode=CONTROL_POLICY, action=action.tolist(),
-                                        motion_epoch=request["motion_epoch"], frame_pair=request.get("frame_pair"))
+                                        motion_epoch=request["motion_epoch"], frame_pair=request.get("frame_pair"),
+                                        pipeline=request.get("pipeline", False))
         elif mode == CONTROL_HOLD:
             header, _payload = arm.call("step", mode=CONTROL_HOLD, motion_epoch=request.get("motion_epoch", -1),
                                         frame_pair=request.get("frame_pair"))
@@ -145,9 +158,13 @@ def handle(request, arm):
             raise ValueError("AGX returned an invalid executed action")
         if header["action_type"] not in {CONTROL_POLICY, CONTROL_HUMAN, CONTROL_HOLD}:
             raise ValueError(f"unexpected action_type {header['action_type']}")
-        return dict(action=executed, action_type=header["action_type"], step_receipt=header.get("step_receipt"))
+        reply = dict(action=executed, action_type=header["action_type"], step_receipt=header.get("step_receipt"))
+        if _payload:
+            reply["step_images"] = unpack_images(_payload)
+        return reply
     if op in {"get_observation", "get_info_for_step"}:
-        header, payload = arm.call("observe", for_step=(op == "get_observation"))
+        header, payload = arm.call("observe", for_step=(op == "get_observation"),
+                                   continue_epoch=request.get("continue_epoch"))
         body = dict(
             done=bool(header["done"]),
             success=bool(header["success"]),
@@ -162,7 +179,17 @@ def handle(request, arm):
             observation_issue=header.get("observation_issue"),
         )
         if op == "get_observation":
-            body["observation"] = _observation(header, payload)
+            if header.get("images_follow_step") and not payload:
+                if (header["motion_epoch"] != request.get("continue_epoch") or not header["motion_enabled"]
+                        or header["paused"] or header["done"] or header.get("prompt") != PROMPT):
+                    raise RuntimeError("invalid deferred observation")
+                state = np.asarray(header["state"], dtype=np.float32)
+                if state.shape != (7,) or not np.isfinite(state).all():
+                    raise ValueError("invalid state in deferred observation")
+                body["images_follow_step"] = True
+                body["observation"] = dict(state=state, prompt=PROMPT)
+            else:
+                body["observation"] = _observation(header, payload)
         return body
     if op == "render":
         header, payload = arm.call("observe")

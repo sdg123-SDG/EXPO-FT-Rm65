@@ -39,7 +39,9 @@ class EpisodeControls(unittest.TestCase):
                     self.assertEqual((action[6], kind), (expected, "human"))
         arm.on_key("g")
         arm.on_key("O")
-        self.assertEqual([c.args[0]["position"] for c in arm.link.send_only.call_args_list], [1, 1000, 1])
+        pick = {"command": "set_gripper_pick_on", "speed": 500, "force": 500, "block": False}
+        release = {"command": "set_gripper_position", "position": 1000, "block": False}
+        self.assertEqual([c.args[0] for c in arm.link.send_only.call_args_list], [pick, release, pick])
         self.assertEqual([intent for _, intent in arm.gripper_history], [1.0, -1.0, 1.0])
 
     def test_windows_synthetic_key_repeats_do_not_toggle_or_delay_g(self):
@@ -81,6 +83,17 @@ class EpisodeControls(unittest.TestCase):
         pair("o")
         self.assertEqual(keys.next_key(), "O")
         self.assertIsNone(keys.next_key())
+        held.add(ord("T"))
+        for _ in range(24):
+            pair("t")
+        pair("g")
+        self.assertEqual(keys.next_key(), "t")
+        self.assertEqual(keys.next_key(), "g")
+        self.assertIsNone(keys.next_key())
+        held.clear()
+        self.assertIsNone(keys.next_key())
+        pair("T")
+        self.assertEqual(keys.next_key(), "t")
 
     def test_raw_ctrl_c_never_becomes_a_gripper_command(self):
         keys = ConsoleKeys.__new__(ConsoleKeys)
@@ -168,6 +181,10 @@ class EpisodeControls(unittest.TestCase):
             self.assertEqual(arm.step(target, "policy", paused["motion_epoch"])[1], "hold")
             arm.on_key("t")
             teach = arm.observe()[0]
+            for _ in range(20):
+                arm.on_key("t")
+            self.assertTrue(arm.drag and not arm.clutch)
+            self.assertEqual(arm.motion_epoch, teach["motion_epoch"])
             self.assertEqual(arm.step(None, "hold", paused["motion_epoch"])[1], "hold")
             self.assertEqual(arm.step(None, "hold", teach["motion_epoch"])[1], "human")
             arm.on_key("g")

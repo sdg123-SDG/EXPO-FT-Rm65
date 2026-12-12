@@ -74,7 +74,7 @@ class MemorySocket:
         if payload["command"] == "get_current_arm_state":
             reply = {"state": "current_arm_state", "arm_state": {"joint": self.feedback, "pose": [0] * 6}}
             self.reply = json.dumps(reply).encode() + b"\r\n"
-        elif payload["command"] in ("movej_canfd", "set_gripper_position"):
+        elif payload["command"] in ("movej_canfd", "set_gripper_position", "set_gripper_pick_on"):
             self.sent.append(payload)
         else:
             raise AssertionError(payload)

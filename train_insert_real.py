@@ -111,10 +111,19 @@ class InsertClient(EnvClient):
     last_issue_ns = None
     frame_pair = None
     step_receipt = None
+    pipeline = False
+    continue_epoch = None
+    pending_observation = None
 
     def _call_operation(self, operation, request, *, retry=False):
+        if operation != "step":
+            self.pending_observation = None
+        if operation == "get_observation" and self.pipeline:
+            request = dict(request, continue_epoch=self.continue_epoch)
+            self.continue_epoch = None  # One observation only, including across pauses.
         if operation == "step":
-            request = dict(request, motion_epoch=self.motion_epoch, frame_pair=self.frame_pair)
+            request = dict(request, motion_epoch=self.motion_epoch, frame_pair=self.frame_pair,
+                           pipeline=self.pipeline)
             self.step_receipt = None
         recovering = False
         while True:
@@ -133,7 +142,13 @@ class InsertClient(EnvClient):
                     request = dict(request, mode="hold", action=[])
                 elif operation == "release_policy":
                     operation = "get_observation"
+                elif operation == "get_observation":
+                    request = dict(request, continue_epoch=None)
         if operation == "get_observation":
+            if response.get("images_follow_step"):
+                if not self.pipeline or response["motion_epoch"] != request.get("continue_epoch"):
+                    raise RuntimeError("unrequested image deferral")
+                self.pending_observation = response["observation"]
             self.frame_pair = response.get("frame_pair")
             self.motion_epoch = response["motion_epoch"]
             self.paused = response["paused"]
@@ -147,10 +162,18 @@ class InsertClient(EnvClient):
                     except OSError:
                         logging.exception("Could not save the observation diagnostic")
                 self.last_issue_ns = issue["time_ns"]
-        if operation == "step" and response["action_type"] in {"policy", "human"}:
+        if operation == "step":
+            pending, self.pending_observation = self.pending_observation, None
+            if response["action_type"] == "hold":
+                return response
             receipt = response["step_receipt"]
             if not receipt or [receipt["image_ns"], receipt["wrist_ns"]] != self.frame_pair:
                 raise RuntimeError("executed step does not match the learner's observation")
+            if pending is not None:
+                if response["action_type"] != "policy" or "step_images" not in response:
+                    raise RuntimeError("missing images for a completed policy step")
+                image, wrist = response["step_images"]
+                pending.update(image=image, wrist_image=wrist)
             self.step_receipt = receipt
         return response
 
@@ -165,6 +188,34 @@ class InsertEnvironment(EnvClientWrapper):
         # The simulator recovery path implicitly resets and resumes the episode.
         # InsertClient fences the real arm before recovering the transport.
         return thunk()
+
+
+def warm_insert_inference(agent, observation):
+    """Compile the full policy before release. Discard outputs and the advanced RNG."""
+    logging.info("Insert inference warmup before policy release. No warmup actions will be sent.")
+    start = time.monotonic()
+    actions, _, info = agent.sample_actions(observation)
+    jax.block_until_ready((actions, info.get("candidate_q_values"), info.get("selected_candidate")))
+    logging.info("Insert inference ready in %.2fs, discarding warmup actions", time.monotonic() - start)
+
+
+def report_insert_timing(rows):
+    """Use AGX completion times. Exclude pauses, teach samples and mode changes."""
+    inner, boundaries = [], []
+    for (prev_mode, prev), (mode, current) in zip(rows, rows[1:]):
+        if mode != "policy" or prev_mode != "policy":
+            continue
+        if "motion_epoch" not in current or current["motion_epoch"] != prev.get("motion_epoch"):
+            continue
+        ms = current.get("interval_ms")
+        if ms is not None and ms > 0:
+            (inner if current["images_follow_step"] else boundaries).append(ms)
+    if inner or boundaries:
+        logging.info("Insert policy | within block median %s ms (n=%d) | replan median %s ms (n=%d) | "
+                     "including replans %.2f Hz",
+                     f"{np.median(inner):.1f}" if inner else "-", len(inner),
+                     f"{np.median(boundaries):.1f}" if boundaries else "-", len(boundaries),
+                     1000 / np.mean(inner + boundaries))
 
 
 def main(_):
@@ -374,6 +425,10 @@ def main(_):
             logging.info("Restored replay sampler RNG after %d draws", draws)
 
 
+    if is_insert and model_cls == "EXPOLearner":
+        logging.info("Insert policy ready | step=%d edit_scale=%.4g replan_steps=%d",
+                     start_step, agent.edit_scale, agent.replan_steps)
+
     if profile_steps:
         critic_stage = jax.jit(type(agent)._critic_stage, static_argnames="utd_ratio")
         vla_stage = jax.jit(type(agent)._vla_stage)
@@ -435,14 +490,17 @@ def main(_):
     )
     if is_insert:
         env.client.observation_log = os.path.join(log_dir, "observation_issues.jsonl")
+        env.client.pipeline = FLAGS.delay == 0 and os.environ.get("INSERT_PIPELINE", "1") == "1"
     if resume_live_sim:
         if not resuming or not is_libero90 or env.get_info_for_step()[0]:
             raise RuntimeError("Expected a resumed Task 1 run with the simulator already reset")
         logging.info("Reusing the simulator reset at the saved episode boundary")
     else:
-        env.reset()
+        initial_obs = env.reset()
     if is_insert:
-        # The first reset has no learner update behind it. Release as soon as the scene is ready.
+        if not resume_live_sim and initial_obs is not None:
+            warm_insert_inference(agent, initial_obs)
+        # The first planning observation is captured separately after release.
         env.client.release_policy(env.env_id)
     logging.info(f"Created training environment {env.env_id}")
 
@@ -553,6 +611,7 @@ def main(_):
     first_step_of_episode = True
     previous_epoch = None
     previous_state = None
+    timing_rows = []
 
     for i in tqdm.tqdm(
         range(start_step + int(resume_live_sim), FLAGS.max_steps + 1), smoothing=0.1, disable=not FLAGS.tqdm
@@ -563,6 +622,8 @@ def main(_):
         timer.tick("total")
 
         with timer.context("obs"):
+            if is_insert and env.client.pipeline and action_plan and action_type == "policy":
+                env.client.continue_epoch = previous_epoch
             observation = env.get_observation()
             if is_insert:
                 while env.client.paused:
@@ -603,6 +664,8 @@ def main(_):
                 and motion_enabled
             )
             if need_plan:
+                if is_insert and env.client.pending_observation is not None:
+                    raise RuntimeError("planning requires a complete camera pair")
                 sample_start = time.time()
                 action_chunk, agent, sample_info = sampler.sample(agent, observation, step_metrics)
                 episode_log.sample_info_history.append(sample_info)
@@ -622,6 +685,8 @@ def main(_):
                         "selected_type": "vla" if selected < agent.N else "edit",
                         "selected_q": q_values[selected],
                     }
+                    if is_insert and model_cls == "EXPOLearner":
+                        record["edit_scale"] = float(agent.edit_scale)
                     try:
                         with open(os.path.join(log_dir, "action_selection.jsonl"), "a") as stream:
                             stream.write(json.dumps(record, allow_nan=False) + "\n")
@@ -637,7 +702,10 @@ def main(_):
                 )
 
         # Pacing is anchored to the previous step's dispatch time, not its return, so latency does not accumulate.
-        sleep_left = 0.0 if last_control_start is None else dt - (time.time() - last_control_start)
+        # AGX enforces the minimum interval using its own monotonic clock, even
+        # when two requests arrive close together after network jitter.
+        paced_at_arm = is_insert and env.client.pending_observation is not None
+        sleep_left = 0.0 if last_control_start is None or paced_at_arm else dt - (time.time() - last_control_start)
         step_metrics["timing/sleep_left_ms"] = sleep_left * 1000.0
         with timer.context("wait"):
             if sleep_left > 0:
@@ -710,11 +778,17 @@ def main(_):
             # Queued only; the buffer insert happens before the next update or at episode end.
             if is_insert:
                 transition["step_receipt"] = env.client.step_receipt
+                if "image" not in observation or "wrist_image" not in observation:
+                    raise RuntimeError("incomplete observation cannot enter replay")
+                timing_rows.append((action_type, env.client.step_receipt))
             sink.record_transition(i, transition)
             transitions_since_update += 1
 
         can_update = not device_fault and training_log.ep_count >= FLAGS.warmup_episodes and i >= FLAGS.batch_size
         if done:
+            if is_insert:
+                report_insert_timing(timing_rows)
+                timing_rows.clear()
             commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
                            success=success, device_fault=device_fault)
             if is_insert and FLAGS.checkpoint_buffer and not device_fault:
