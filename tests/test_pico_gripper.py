@@ -56,7 +56,7 @@ class PicoGripperTest(unittest.TestCase):
             arm.step([], "hold")
             self.assertEqual(self.policy(expected), expected)
         self.assertEqual([c for _, c in self.sent], [PICK, POSITION, PICK])
-        self.assertEqual(arm.link.read_gripper_once.call_count, 2)
+        self.assertEqual(arm.link.request_gripper_read.call_count, 2)
 
     def test_direct_lowercase_and_uppercase_share_teach_only_toggle(self):
         self.arm.on_key("g")
@@ -93,8 +93,8 @@ class PicoGripperTest(unittest.TestCase):
     def test_aperture_at_entry_overrules_command_even_if_first_tap_later(self):
         arm = self.arm
         self.policy(-1.)
-        arm.link.read_gripper_once.side_effect = lambda: self.feedback(1)
         arm.on_key("t")
+        arm._receive_gripper(dict(state="gripper_state", enable=1, status=1, error=0, actpos=1))
         self.tick(3.)
         arm.on_key("O")
         self.assertEqual(self.sent[-1][1], POSITION)
@@ -108,7 +108,7 @@ class PicoGripperTest(unittest.TestCase):
         self.tick(.2)
         self.feedback(1000)
         self.arm.on_key("t")
-        self.arm.link.read_gripper_once.assert_not_called()
+        self.arm.link.request_gripper_read.assert_not_called()
         self.arm.on_key("O")
         self.assertEqual([c for _, c in self.sent], [PICK, PICK])
         self.feedback(477)

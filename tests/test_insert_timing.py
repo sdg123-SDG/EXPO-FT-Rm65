@@ -38,18 +38,28 @@ class Timing(unittest.TestCase):
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         cls.listener = listener
-        threading.Thread(target=agx_robot.serve, args=(robot, listener), daemon=True).start()
+        cls.endpoint = threading.Thread(target=agx_robot.serve, args=(robot, listener), daemon=True)
+        cls.endpoint.start()
         client = cls.client = InsertClient("127.0.0.1", 0)
         client.pipeline = True
         client._ensure_server()
         cls.arm = ArmClient("127.0.0.1", listener.getsockname()[1])
-        threading.Thread(target=serve, args=(cls.arm, "127.0.0.1", client._server.socket.getsockname()[1]),
-                         daemon=True).start()
+        cls.stop = threading.Event()
+        cls.rollout = threading.Thread(target=serve, args=(cls.arm, "127.0.0.1", client._server.socket.getsockname()[1]),
+                                       kwargs={"stop": cls.stop}, daemon=True)
+        cls.rollout.start()
         cls.env, _ = client.create_env({})
 
     @classmethod
     def tearDownClass(cls):
+        cls.stop.set()
+        cls.robot.close()
         cls.client.close()
+        cls.rollout.join(3)
+        cls.endpoint.join(3)
+        cls.listener.close()
+        if cls.rollout.is_alive() or cls.endpoint.is_alive():
+            raise RuntimeError("loopback threads did not stop")
 
     def setUp(self):
         self.client.reset(self.env)
@@ -107,9 +117,11 @@ class Timing(unittest.TestCase):
             self.assertIn("image", human)
             self.assertEqual(self.client.step(self.env, [], mode="hold")[1], "human")
             self.robot.on_key("g")
-            self.obs()
-            self.assertEqual(self.client.step(self.env, [], mode="hold")[1], "hold")
-            self.execute(self.obs())
+            resumed = self.obs(True)
+            self.assertIn("image", resumed)
+            self.assertIn("wrist_image", resumed)
+            self.assertTrue(self.client.motion_enabled)
+            self.execute(resumed)
         partial = self.obs(True)
         self.robot.on_key("f")
         self.assertIsNone(self.execute(partial, "hold"))
@@ -124,6 +136,32 @@ class Timing(unittest.TestCase):
         obs = self.obs(True)
         self.assertIn("image", obs)
         self.assertFalse(self.execute(obs)["prefetched"])
+
+    def test_paused_observation_wakes_on_operator_change(self):
+        self.execute(self.obs())
+        self.robot.on_key("g")
+        self.obs()
+        self.assertTrue(self.client.paused)
+        count = self.robot.recorded_steps
+        entered = threading.Event()
+        waits = []
+        wait = self.robot.mode_changed.wait
+        def waiting(timeout):
+            entered.set()
+            notified = wait(timeout)
+            waits.append(notified)
+            return notified
+        with patch.object(self.robot.mode_changed, "wait", side_effect=waiting):
+            worker = threading.Thread(target=lambda: (entered.wait(1), self.robot.on_key("t")))
+            worker.start()
+            obs = self.obs()
+            worker.join(1)
+        self.assertEqual(waits, [True])
+        self.assertFalse(self.client.paused or self.client.motion_enabled)
+        self.assertIn("image", obs)
+        self.assertEqual(self.robot.recorded_steps, count)
+        self.robot.on_key("g")
+        self.execute(self.obs())
 
     def test_pause_while_waiting_for_clock(self):
         self.execute(self.obs())

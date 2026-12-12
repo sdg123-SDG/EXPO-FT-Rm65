@@ -58,6 +58,7 @@ def main(port):
                 time.sleep(0.1)
             else:
                 raise RuntimeError("operator key did not reach the simulated arm")
+            assert call("finish_episode", success=True)["status"] == "success"
             print("INSERT_LAUNCH_CHECK_OK", flush=True)
         except Exception as exc:
             errors.append(exc)

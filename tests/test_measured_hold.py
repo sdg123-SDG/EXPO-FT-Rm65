@@ -39,6 +39,85 @@ class MeasuredHold(unittest.TestCase):
         return {"state": "arm_current_trajectory", "type": "none",
                 "data": np.rint(joints * 1000).astype(int).tolist()}
 
+    def pause_for_handoff(self, latency=0.):
+        self.now = 10.
+
+        def advance(seconds):
+            self.now += seconds
+
+        def feedback():
+            advance(latency)
+            return self.joints.copy()
+
+        for clock in (patch("agx_robot.time.monotonic", lambda: self.now),
+                      patch("agx_robot.time.monotonic_ns", lambda: round(self.now * 1e9)),
+                      patch("agx_robot.time.sleep", advance)):
+            clock.start()
+            self.addCleanup(clock.stop)
+        self.arm._measured_deg_unlocked.side_effect = feedback
+        self.arm.on_key("g")
+        self.assertTrue(self.arm.paused and self.arm.stop_confirmed)
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 4)
+        self.arm._measured_deg_unlocked.reset_mock()
+        self.arm.link.rpc.return_value = {"command": "start_drag_teach", "drag_teach": True}
+
+    def test_quick_teach_extends_verified_pause_with_one_new_sample(self):
+        self.pause_for_handoff(latency=.03)
+        # 30 ms pre-hold read, then three replies spanning 100 ms. The two
+        # intervals already include the time spent in each controller call.
+        self.assertAlmostEqual(self.now, 10.16)
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.drag)
+        self.arm._measured_deg_unlocked.assert_called_once()
+        self.assertAlmostEqual(self.now, 10.19)
+        self.assertEqual([p["command"] for p in self.commands()], ["movej", "start_drag_teach"])
+
+    def test_teach_after_pause_window_expires_rechecks_stillness(self):
+        self.pause_for_handoff()
+        self.now += .301
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.drag)
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 3)
+
+    def test_new_connection_cannot_reuse_old_pause_window(self):
+        self.pause_for_handoff()
+        self.arm.link = Mock()
+        self.arm.link.rpc.return_value = {"command": "start_drag_teach", "drag_teach": True}
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.drag)
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 3)
+
+    def test_new_epoch_cannot_reuse_old_pause_window(self):
+        self.pause_for_handoff()
+        self.arm.motion_epoch += 1
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.drag)
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 3)
+
+    def test_drift_seen_by_paused_heartbeat_invalidates_old_window(self):
+        self.pause_for_handoff()
+        shifted = self.joints.copy()
+        shifted[0] += .02
+        codec = Mock()
+        codec.decode_arm_state.return_value = Mock(joint=shifted, arm_err=0, sys_err=0)
+        with patch.dict(sys.modules, {"real.json_codec": codec}):
+            RobotCore._measured_deg_unlocked(self.arm)
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.drag)
+        self.assertGreaterEqual(self.arm._measured_deg_unlocked.call_count, 3)
+
+    def test_quick_teach_never_accepts_stale_new_feedback(self):
+        self.pause_for_handoff()
+        def stale():
+            self.now += .301
+            return self.joints.copy()
+        self.arm._measured_deg_unlocked.side_effect = stale
+        self.arm.link.rpc.return_value = {"command": "set_arm_slow_stop", "arm_slow_stop": True}
+        self.arm.on_key("t")
+        self.assertTrue(self.arm.paused)
+        self.assertFalse(self.arm.drag or self.arm.stop_confirmed or self.arm.clutch)
+        self.assertEqual([p["command"] for p in self.commands()], ["movej", "set_arm_slow_stop"])
+
     def test_pause_then_teach_uses_settled_pose_not_pre_braking_pose(self):
         for delta in (0.054, 0.062, 0.101):
             with self.subTest(delta=delta):
@@ -71,10 +150,12 @@ class MeasuredHold(unittest.TestCase):
     def test_drift_between_pause_and_teach_requires_current_idle_feedback(self):
         arm = self.arm
         arm.on_key("g")
+        arm._measured_deg_unlocked.reset_mock()
         self.joints[2] += 0.101
         arm.link.rpc.side_effect = [self.idle(self.joints), {"command": "start_drag_teach", "drag_teach": True}]
         arm.on_key("t")
         self.assertTrue(arm.drag and not arm.clutch)
+        self.assertGreaterEqual(arm._measured_deg_unlocked.call_count, 4)
         self.assertEqual([p["command"] for p in self.commands()],
                          ["movej", "get_arm_current_trajectory", "start_drag_teach"])
 
@@ -174,7 +255,8 @@ class MeasuredHold(unittest.TestCase):
                       {"command": "movej", "movej": True, "arm_err": 3}):
             with self.subTest(reply=reply):
                 self.arm.link.rpc.return_value = reply
-                self.arm._end_episode_unlocked("f")
+                with self.arm.command_lock:
+                    self.arm._end_episode_unlocked("f")
                 self.assertFalse(self.arm.stop_confirmed)
                 self.assertEqual(self.arm.latch, "f")
                 self.assertEqual(self.arm.step(None, "policy")[1], "hold")

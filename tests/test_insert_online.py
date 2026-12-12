@@ -413,7 +413,8 @@ def test_faults_are_not_task_failures_and_keys_survive():
     stats.on_episode_done.assert_called_once()
 
     robot = RobotCore(dry=True)
-    robot._fault_unlocked("link lost")
+    with robot.command_lock:
+        robot._fault_unlocked("link lost")
     assert robot.latch is None
     header, _ = robot.observe()
     assert header["device_fault"] is True and header["done"] is True and header["success"] is False

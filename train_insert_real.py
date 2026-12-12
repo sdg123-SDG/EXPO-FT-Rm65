@@ -37,7 +37,7 @@ import openpi.training.sharding as openpi_sharding
 
 import warnings
 
-from experience_classes import commit_episode, hold_splits_segment, save_labeled_replay
+from experience_classes import commit_episode, finish_insert_episode, hold_splits_segment, save_labeled_replay
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 FLAGS = flags.FLAGS
@@ -118,8 +118,10 @@ class InsertClient(EnvClient):
     def _call_operation(self, operation, request, *, retry=False):
         if operation != "step":
             self.pending_observation = None
-        if operation == "get_observation" and self.pipeline:
-            request = dict(request, continue_epoch=self.continue_epoch)
+        if operation == "get_observation":
+            request = dict(request, continue_epoch=self.continue_epoch if self.pipeline else None,
+                           resume_from_epoch=self.motion_epoch,
+                           wait_epoch=self.motion_epoch if self.paused else None)
             self.continue_epoch = None  # One observation only, including across pauses.
         if operation == "step":
             request = dict(request, motion_epoch=self.motion_epoch, frame_pair=self.frame_pair,
@@ -629,11 +631,12 @@ def main(_):
                 while env.client.paused:
                     # Preserve the current episode without spending training
                     # steps, writing duplicate frames or running the learner.
-                    time.sleep(0.25)
                     observation = env.get_observation()
                 if previous_epoch is not None and previous_epoch != env.client.motion_epoch:
                     action_plan.clear()
                     sampler.on_human_takeover()
+                    if env.client.motion_enabled and action_type == "human":
+                        action_type = "hold"  # Plan now using this new, complete pair.
                     if hold_baseline is None:
                         hold_baseline = previous_state
                 previous_epoch = env.client.motion_epoch
@@ -655,8 +658,8 @@ def main(_):
 
         with timer.context("plan"):
             # Hold, pause and drag-teach do not request a new chunk.
-            # After a human step, action_type stays "human" for one cycle so the
-            # arm holds, a fresh observation is taken, and only then is a chunk planned.
+            # Insert can resume immediately with a fresh pair after a confirmed
+            # handover. Legacy clients keep the explicit hold step.
             need_plan = (
                 not action_plan
                 and action_type != "human"
@@ -704,7 +707,7 @@ def main(_):
         # Pacing is anchored to the previous step's dispatch time, not its return, so latency does not accumulate.
         # AGX enforces the minimum interval using its own monotonic clock, even
         # when two requests arrive close together after network jitter.
-        paced_at_arm = is_insert and env.client.pending_observation is not None
+        paced_at_arm = is_insert and (env.client.pending_observation is not None or done or not motion_enabled)
         sleep_left = 0.0 if last_control_start is None or paced_at_arm else dt - (time.time() - last_control_start)
         step_metrics["timing/sleep_left_ms"] = sleep_left * 1000.0
         with timer.context("wait"):
@@ -789,11 +792,16 @@ def main(_):
             if is_insert:
                 report_insert_timing(timing_rows)
                 timing_rows.clear()
-            commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
-                           success=success, device_fault=device_fault)
-            if is_insert and FLAGS.checkpoint_buffer and not device_fault:
-                save_labeled_replay(sink, training_log.ep_count, episode_log, success)
-            pending_reset = reset_executor.submit(env.reset)
+            if is_insert and not device_fault and not (episode_log.policy_steps or episode_log.human_steps):
+                can_update = False
+                logging.warning("Empty Insert label. No replay episode or learner update.")
+            else:
+                commit_episode(sink, batch_processor, buffer_lock, training_log, episode_log, step_metrics,
+                               success=success, device_fault=device_fault)
+                if is_insert and FLAGS.checkpoint_buffer and not device_fault:
+                    save_labeled_replay(sink, training_log.ep_count, episode_log, success)
+            if not is_insert:
+                pending_reset = reset_executor.submit(env.reset)
 
         if FLAGS.update_type == "step" and can_update:
             if FLAGS.num_updates > 0:
@@ -824,6 +832,20 @@ def main(_):
             if is_libero90 and not device_fault:
                 logging.info("%s episode=%d env_step=%d success=%s replay=%d", FLAGS.config_task.env_type, training_log.ep_count,
                              i, success, len(replay_buffer))
+            if is_insert:
+                # One physical episode per launch. No next-scene RPC, no wait
+                # for another operator key, no policy release after a label.
+                training_log.maybe_add_success_rate(i, step_metrics)
+                sink.record_log(i, step_metrics)
+                finish_insert_episode(
+                    sink=sink, client=env.client, manager=checkpoint_manager, save_checkpoint=save_checkpoint,
+                    agent=agent, step=i, success=success, device_fault=device_fault,
+                    updates_completed=updates_completed, checkpoint_model=FLAGS.checkpoint_model)
+                sampler.close()
+                prefetch_pool.shutdown(wait=True)
+                reset_executor.shutdown(wait=True)
+                env.client.close()
+                return
             episode_log.reset()
             with buffer_lock:
                 batch_processor.on_episode_start()
@@ -832,9 +854,6 @@ def main(_):
             sink.flush_episode(i, agent)
 
             pending_reset.result()  # re-raises reset failures on the main thread
-            if is_insert and not (FLAGS.stop_after_one_update and updates_completed == 1):
-                # Scene reset and the learner update are both finished. Only then may the arm move.
-                env.client.release_policy(env.env_id)
             if FLAGS.stop_after_one_update and updates_completed == 1:
                 if checkpoint_manager.latest_step() != i:
                     save_checkpoint(checkpoint_manager, agent, i)

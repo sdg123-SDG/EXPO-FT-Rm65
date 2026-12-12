@@ -124,10 +124,13 @@ def handle(request, arm):
     if op == "create_env":
         arm.call("ping")
         return dict(env_id="insert-real", task_description=PROMPT)
+    if op == "finish_episode":
+        header, _ = arm.call("finish_episode", success=request["success"])
+        return header
     if op == "reset":
         header, payload = arm.call("reset", timeout=None)
         if header.get("device_fault"):
-            raise RuntimeError("AGX reported a device fault during reset")
+            raise RuntimeError(header.get("message") or "AGX reported a device fault during reset")
         return dict(observation=_observation(header, payload), done=bool(header["done"]))
     if op == "release_policy":
         header, payload = arm.call("release")
@@ -164,6 +167,8 @@ def handle(request, arm):
         return reply
     if op in {"get_observation", "get_info_for_step"}:
         header, payload = arm.call("observe", for_step=(op == "get_observation"),
+                                   wait_epoch=request.get("wait_epoch"),
+                                   resume_from_epoch=request.get("resume_from_epoch"),
                                    continue_epoch=request.get("continue_epoch"))
         body = dict(
             done=bool(header["done"]),
@@ -198,10 +203,10 @@ def handle(request, arm):
     raise ValueError(f"unsupported operation {op}")
 
 
-def serve(arm, learner_host, learner_port):
+def serve(arm, learner_host, learner_port, *, stop=None):
     """Reconnect the local learner WebSocket with motion revoked on AGX."""
     packer = msgpack_numpy.Packer()
-    while True:
+    while stop is None or not stop.is_set():
         try:
             with connect(f"ws://{learner_host}:{learner_port}", compression=None, max_size=None) as conn:
                 print(f"[rollout] connected to learner {learner_host}:{learner_port}", flush=True)
@@ -216,7 +221,10 @@ def serve(arm, learner_host, learner_port):
             print(f"[rollout] learner transport unavailable: {exc}", flush=True)
         finally:
             arm.close()  # AGX revokes motion on peer EOF.
-        time.sleep(1)
+        if stop is None:
+            time.sleep(1)
+        elif stop.wait(1):
+            break
 
 
 def main():

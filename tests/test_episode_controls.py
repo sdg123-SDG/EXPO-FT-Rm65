@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agx_robot import ObservationUnavailable, RobotCore
+from scripts import start_insert as launcher
 from scripts.insert_keyboard import ConsoleKeys, _InputRecord
 
 
@@ -48,7 +49,7 @@ class EpisodeControls(unittest.TestCase):
     def _console_queue():
         keys = ConsoleKeys.__new__(ConsoleKeys)
         keys.pressed = set()
-        keys.toggle_keys_down = set()
+        keys.toggle_keys_down = {}
         keys.handle = None
         held = set()
         keys.key_state = lambda vk: 0x8000 if vk in held else 0
@@ -124,6 +125,29 @@ class EpisodeControls(unittest.TestCase):
         pair("\x00", vk=79, scan=0x18)
         pair("g")
         self.assertEqual([keys.next_key() for _ in range(4)], ["O", "O", "g", None])
+
+    def test_windows_native_handoffs_do_not_wait_for_queue_to_drain(self):
+        keys, _, pair = self._console_queue()
+        for key in "nGtgNGTg":
+            pair(key, scan={"g": 0x22, "t": 0x14, "n": 0x31}[key.lower()])
+        self.assertEqual([keys.next_key() for _ in range(7)], ["g", "t", "g", "g", "t", "g", None])
+
+    def test_windows_holding_pause_or_teach_does_not_rearm_on_synthetic_release(self):
+        for ch, scan in (("g", 0x22), ("t", 0x14)):
+            with self.subTest(key=ch):
+                keys, held, pair = self._console_queue()
+                held.add(ord(ch.upper()))
+                pair(ch, scan=scan)
+                self.assertEqual(keys.next_key(), ch)
+                self.assertIsNone(keys.next_key())
+                for _ in range(40):
+                    pair(ch, scan=scan)
+                held.clear()
+                pair("f")
+                self.assertEqual(keys.next_key(), "f")
+                self.assertIsNone(keys.next_key())
+                pair(ch, scan=scan)
+                self.assertEqual(keys.next_key(), ch)
 
     def test_windows_held_gripper_stays_latched_through_release_and_repeat_backlog(self):
         keys, held, pair = self._console_queue()
@@ -264,6 +288,67 @@ class EpisodeControls(unittest.TestCase):
                     arm._aligned_observation()
             for name in ("D435i=", "D405=", "joint_feedback=", "control_lock_wait_ms="):
                 self.assertIn(name, str(error.exception))
+
+
+class WindowsOperatorLoop(unittest.TestCase):
+    def run_events(self, tail):
+        events = [
+            (None, "learner", "EnvClient listening for rollout client on 127.0.0.1:18120"),
+            (None, "agx", "[agx] listening on 127.0.0.1:18112"),
+            (None, "agx", "[agx] waiting for r | ready"),
+            ("r", "agx", "scene accepted"),
+            *tail,
+        ]
+        console = ConsoleKeys.__new__(ConsoleKeys)
+        console.handle = 123
+        console.wait = Mock(return_value=0)
+        console.close = Mock()
+        sessions = {role: Mock() for role in ("agx", "learner", "rollout")}
+        for child in sessions.values():
+            child.wait.return_value = 0
+            child.poll.side_effect = lambda proc=child: 0 if proc.wait.called else None
+            child.stdin.write.return_value = 1
+        with patch.object(launcher.os, "name", "nt"), patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(launcher, "console_keys", console), patch("builtins.print"), \
+                patch.object(launcher, "read_key", side_effect=[k for k, _, _ in events]), \
+                patch.object(launcher.queue, "Queue") as queue, \
+                patch.object(launcher, "ssh_session", side_effect=lambda role, *args: sessions[role]):
+            queue.return_value.get.side_effect = [
+                (role, line) if role else launcher.queue.Empty() for _, role, line in events
+            ]
+            launcher.launch(False, None)
+        self.assertTrue(all(c.kwargs["timeout"] == 0 for c in queue.return_value.get.call_args_list))
+        console.close.assert_called_once()
+        return sessions, console
+
+    def test_windows_console_wakes_for_pause_without_waiting_on_ssh(self):
+        sessions, console = self.run_events([
+            (None, None, None),  # no SSH output or key
+            ("g", None, None), ("t", None, None), ("g", None, None),
+            (None, "learner", None),
+        ])
+        console.wait.assert_called_once_with(console.handle, 10)
+        sent = [c.args[0] for c in sessions["agx"].stdin.write.call_args_list]
+        self.assertEqual(sent[:4], [b"r", b"g", b"t", b"g"])
+
+    def test_windows_exit_after_label_waits_for_learner_even_if_agx_exits_first(self):
+        for key, confirmation in (("s", "[agx] episode label SUCCESS; policy motion revoked"),
+                                  ("f", "[agx] episode labeled; waiting for replay save before exit")):
+            with self.subTest(label=key):
+                sessions, _ = self.run_events([
+                    (key, None, None), ("q", "agx", confirmation),
+                    (None, "agx", None), ("q", "learner", "cleanup"), (None, "learner", None),
+                ])
+                sessions["learner"].terminate.assert_not_called()
+                sent = [c.args[0] for c in sessions["agx"].stdin.write.call_args_list]
+                self.assertEqual(sent, [b"r", key.encode(), b"q"])
+
+    def test_windows_unaccepted_label_does_not_stall_quit(self):
+        sessions, _ = self.run_events([
+            ("f", None, None), ("q", "agx", "[agx] q: exiting an unlabeled episode"),
+            (None, "agx", None),
+        ])
+        sessions["learner"].terminate.assert_called_once()
 
 
 if __name__ == "__main__":

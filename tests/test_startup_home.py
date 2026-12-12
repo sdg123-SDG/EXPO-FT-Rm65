@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from agx_robot import RobotCore, RolloutDisconnected
+from agx_robot import ObservationUnavailable, RobotCore, RolloutDisconnected
 from scripts import insert_startup_home as home
 from scripts import start_insert as launcher
 
@@ -114,7 +114,27 @@ class StartupRouting(unittest.TestCase):
                 popen.assert_not_called()
                 self.assertFalse(robot.home_hold_pending)
                 if reattach:
-                    self.assertEqual(robot.scene_key, "n")
+                    self.assertFalse(robot.initial_scene_pending)
+
+    def test_first_invalid_frame_reacquires_without_another_key_or_open(self):
+        robot = RobotCore(dry=False)
+        robot._prepare_controller_unlocked = Mock()
+        robot._measured_deg_unlocked = Mock(return_value=robot._q_deg)
+        robot._set_gripper_unlocked = Mock(return_value=True)
+        image = np.zeros((224, 224, 3), np.uint8)
+        stamps = dict(image_ns=1, wrist_ns=2, feedback_ns=3)
+        robot._aligned_observation = Mock(side_effect=[
+            ObservationUnavailable("D435i: frame age_ms=-118.5 outside valid range"),
+            (image, image, np.zeros(7), stamps)])
+        def confirm():
+            if robot.waiting_reset and not robot.ready:
+                robot.on_key("r")
+        header, _ = robot.reset(confirm)
+        self.assertEqual(robot._aligned_observation.call_count, 2)
+        self.assertEqual(header["image_ns"], 1)
+        self.assertFalse(header["motion_enabled"] or header["device_fault"] or header["observation_cached"])
+        robot._set_gripper_unlocked.assert_called_once()
+        self.assertFalse(robot.initial_scene_pending)
 
     def test_r_is_disarmed_even_after_label_or_fault_reset(self):
         for end in ("s", "f", "fault"):
@@ -138,35 +158,50 @@ class StartupRouting(unittest.TestCase):
                     robot.revoke("lost reply")
                 else:
                     robot.on_key(end)
-                def next_scene():
-                    if robot.waiting_reset and not robot.ready:
-                        for key in "rrgt":
-                            robot.on_key(key)
-                        self.assertFalse(robot.ready or robot.clutch or robot.drag)
-                        robot._set_gripper_unlocked.assert_called_once()
-                        robot.on_key("n")
                 with patch("builtins.print") as output:
-                    robot.reset(next_scene)
+                    header, _ = robot.reset()
+                    self.assertTrue(header["done"] and header["device_fault"])
+                    for key in "rrngt":
+                        robot.on_key(key)
+                    self.assertFalse(robot.clutch or robot.drag or robot.waiting_reset)
                 transcript = str(output.call_args_list)
                 self.assertNotIn("waiting for r", transcript)
                 self.assertNotIn("按 r", transcript)
-                self.assertIn("waiting for n", transcript)
+                self.assertNotIn("waiting for n", transcript)
+                self.assertIn("保持停机", transcript)
                 self.assertFalse(robot.clutch or robot.learner_released)
-                self.assertEqual(robot._set_gripper_unlocked.call_count, 2)
+                robot._set_gripper_unlocked.assert_called_once()
 
-    def test_windows_discards_unprompted_scene_keys_silently(self):
+    def test_failed_start_does_not_retry_or_wait_for_another_key(self):
+        robot = RobotCore(dry=False)
+        robot._prepare_controller_unlocked = Mock()
+        robot._measured_deg_unlocked = Mock(side_effect=TimeoutError("lost feedback"))
+        robot._set_gripper_unlocked = Mock()
+        def first():
+            if robot.waiting_reset and robot.initial_scene_pending:
+                robot.on_key("r")
+        header, _ = robot.reset(first)
+        self.assertTrue(header["device_fault"])
+        self.assertIn("lost feedback", header["message"])
+        self.assertFalse(robot.initial_scene_pending or robot.clutch or robot.waiting_reset)
+        robot._prepare_controller_unlocked.assert_called_once()
+        robot._set_gripper_unlocked.assert_not_called()
+
+    def test_windows_forwards_only_one_prompted_start_per_launch(self):
         events = [
             (None, "learner", "EnvClient listening for rollout client on 127.0.0.1:18120"),
             ("r", "agx", "[agx] listening on 127.0.0.1:18112"),
             ("n", "agx", "[agx] waiting for r | ready"),
             ("r", "agx", "scene accepted"),
             ("r", "agx", "clutch OFF"),
+            ("g", "agx", "pause"),
             ("t", "agx", "teach"),
+            ("O", "agx", "gripper"),
             ("r", "agx", "teach"),
             ("g", "agx", "replan"),
-            ("n", "agx", "[agx] waiting for n | ready"),
-            ("r", "agx", "still waiting"),
-            ("n", "agx", "scene accepted"),
+            ("f", "agx", "finished"),
+            ("n", "agx", "[agx] waiting for r | duplicate"),
+            ("r", "agx", "finished"),
             ("n", "learner", None),
         ]
         sessions = {role: Mock() for role in ("agx", "learner", "rollout")}
@@ -179,8 +214,10 @@ class StartupRouting(unittest.TestCase):
             q.return_value.get.side_effect = [(role, line) for _, role, line in events]
             launcher.launch(False, "saved_run")
         writes = [call.args[0] for call in sessions["agx"].stdin.write.call_args_list]
-        self.assertEqual(writes, [b"r", b"t", b"g", b"n"])
+        self.assertEqual(writes, [b"r", b"g", b"t", b"O", b"g", b"f"])
+        self.assertTrue(all(call.kwargs["timeout"] == 0 for call in q.return_value.get.call_args_list[1:]))
         self.assertEqual(sum("'r'" in str(call.args[0]) for call in output.call_args_list), 1)
+        self.assertTrue(any("'O' sent to AGX SSH" in str(call.args[0]) for call in output.call_args_list))
 
     def test_failed_worker_blocks_rollout(self):
         with self.assertRaisesRegex(RuntimeError, "rollout disabled"):
@@ -190,13 +227,15 @@ class StartupRouting(unittest.TestCase):
         for resume in (None, "saved_run"):
             with self.subTest(resume=resume), patch.object(launcher.os, "name", "nt"), \
                     patch.object(launcher.sys.stdin, "isatty", return_value=True), \
-                    patch.object(launcher, "read_key", return_value=None), \
+                    patch.object(launcher, "read_key", side_effect=[None] * 5 + ["r"]), \
                     patch.object(launcher.queue, "Queue") as queue, \
                     patch.object(launcher.time, "monotonic", side_effect=range(0, 100, 10)), \
                     patch.object(launcher, "ssh_session") as ssh:
                 queue.return_value.get.side_effect = [
                     ("learner", "EnvClient listening for rollout client on 127.0.0.1:18120"),
-                    ("agx", "[agx] listening on 127.0.0.1:18112"), ("agx", None), ("learner", None),
+                    ("agx", "[agx] listening on 127.0.0.1:18112"), ("agx", None),
+                    ("agx", "[agx] listening on 127.0.0.1:18112"),
+                    ("agx", "[agx] waiting for r | stale"), ("learner", None),
                 ]
                 ssh.return_value.wait.return_value = 0
                 launcher.launch(False, resume)
@@ -204,6 +243,7 @@ class StartupRouting(unittest.TestCase):
                 self.assertEqual(len(commands), 2)
                 self.assertNotIn("--reattach", commands[0])
                 self.assertEqual(commands[1], commands[0] + " --reattach")
+                ssh.return_value.stdin.write.assert_not_called()
 
 
 @unittest.skipUnless(home.TRIAL.is_dir(), "requires installed AGX bridge and simulation model")

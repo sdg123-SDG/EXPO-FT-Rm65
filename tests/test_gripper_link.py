@@ -97,6 +97,55 @@ class GripperLinkTest(unittest.TestCase):
             self.assertIsNone(self.link.read_gripper_once())
         self.assertEqual(self.events, [ACK, STATUS])
 
+    def test_teach_probe_never_waits_or_reads_and_next_rpc_delivers_feedback(self):
+        with patch.object(self.wire, "recv", side_effect=AssertionError("probe waited for a reply")):
+            self.assertTrue(self.link.request_gripper_read())
+            self.assertFalse(self.link.request_gripper_read())
+            self.assertIsNone(self.link.read_gripper_once())
+        self.assertEqual(self.wire.sent, [(10., {"command": "get_gripper_state"})])
+        self.assertEqual(self.wire.timeout, 8.)
+        self.assertEqual(self.wire.now, 10.)
+        self.assertEqual(self.events, [])
+        self.wire.sleep(.099)
+        self.wire.incoming = [line(ACK) + line(STATUS) + line(ARM)]
+        self.assertEqual(self.link.rpc(READ, timeout_s=.5), ARM)
+        self.assertEqual(self.events, [ACK, STATUS])
+        self.assertTrue(self.link.request_gripper_read())
+
+    def test_silent_teach_probe_does_not_delay_arm_or_overlap_after_expiry(self):
+        self.assertTrue(self.link.request_gripper_read())
+        self.wire.incoming = [line(ARM)]
+        self.assertEqual(self.link.rpc(READ), ARM)
+        self.assertEqual(self.wire.now, 10.)
+        self.wire.sleep(.101)
+        self.assertFalse(self.link.request_gripper_read())
+        self.assertIsNone(self.link.read_gripper_once())
+        self.assertEqual(len(self.wire.sent), 2)
+        self.wire.incoming = [line(STATUS), line(ARM)]
+        self.assertEqual(self.link.rpc(READ), ARM)
+        self.assertEqual(self.events, [])
+        self.assertTrue(self.link.request_gripper_read())
+
+    def test_new_gripper_target_invalidates_outstanding_probe_even_inside_100ms(self):
+        for target in (CLOSE, OPEN):
+            self.assertTrue(self.link.request_gripper_read())
+            self.link.send_only(target)
+            self.wire.incoming = [line(STATUS) + line(ARM)]
+            self.assertEqual(self.link.rpc(READ), ARM)
+            self.assertLess(self.wire.now - self.wire.sent[-3][0], .1)
+            self.assertEqual(self.events, [])
+            self.wire.sleep(.2)
+
+    def test_teach_probe_skips_busy_send_slot_and_propagates_disconnection(self):
+        self.link.send_only(CLOSE)
+        self.assertFalse(self.link.request_gripper_read())
+        self.assertEqual(self.wire.now, 10.)
+        self.wire.sleep(.021)
+        with patch.object(self.wire, "sendall", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                self.link.request_gripper_read()
+        self.assertEqual(self.wire.timeout, 8.)
+
     def test_teach_query_timeout_no_retry_late_grip_ack_before_arm_feedback(self):
         self.assertIsNone(self.link.read_gripper_once())
         self.assertIsNone(self.link.read_gripper_once())

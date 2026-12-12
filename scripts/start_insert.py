@@ -89,8 +89,9 @@ def launch(check, resume, warmup_from=()):
     prompted = set()
     arm_ready = False
     operator_ready = False
-    scene_key = None
+    initial_start_available = True
     quitting = False
+    label_confirmed = False
     dry_ready = False
     reconnect_at = None
 
@@ -113,21 +114,22 @@ def launch(check, resume, warmup_from=()):
                 sessions["agx"] = start_agx(reattach=True)
                 reconnect_at = None
             key = None if check else read_key()
+            had_key = key is not None
             if key == "q" and arm_ready and not quitting:
                 sessions["agx"].stdin.write(b"q")
                 quitting = True
-                print("[pc] q received; closing this session after any labeled replay is saved.", flush=True)
-            elif key == "\x03" or (key == "q" and not arm_ready):
+                print("[pc] 已请求退出。已标记的回合会等服务器保存和更新完成。", flush=True)
+            elif key == "\x03" or (key == "q" and not arm_ready and not quitting):
                 print("[pc] Stopping the Insert session.", flush=True)
                 return
-            # Only the current AGX scene prompt may consume a start key.
-            # Drop stray keys locally, including their SSH status messages.
-            if key in {"r", "n"}:
-                if key != scene_key:
+            # Only one scene per manual launch. A repeated prompt or an SSH
+            # reattachment must never rearm the initial confirmation.
+            if key == "r":
+                if not operator_ready or not initial_start_available:
                     key = None
                 else:
-                    scene_key = None
-            if not quitting and key and key in "rngtacsfO":
+                    initial_start_available = False
+            if not quitting and key and key in "rgtacsfO":
                 if operator_ready:
                     try:
                         send_operator_key(sessions["agx"], key)
@@ -137,13 +139,23 @@ def launch(check, resume, warmup_from=()):
                 else:
                     print(f"[pc] {key!r} ignored: AGX operator input is not ready.", flush=True)
             try:
-                # Drain pending operator keys without waiting for SSH output.
-                role, line = events.get(timeout=0 if key else 0.01)
+                # With a live console, never sleep on the SSH queue while an
+                # operator may be trying to pause or end the episode.
+                role, line = events.get(timeout=0 if had_key or console_keys is not None else 0.01)
             except queue.Empty:
+                if not had_key and console_keys is not None:
+                    console_keys.wait_for_input()
                 continue
             if line is None:
                 status = sessions[role].wait(timeout=5)
                 if quitting and role == "agx" and status == 0:
+                    if label_confirmed:
+                        # The AGX can exit immediately after acknowledging
+                        # finish_episode. Keep the learner's SSH session alive
+                        # until its own shutdown, even if q is pressed again.
+                        operator_ready = arm_ready = False
+                        print("[pc] AGX 已退出，等待 Learner 完成并退出。", flush=True)
+                        continue
                     return
                 if role == "learner" and not check and status == 0:
                     return
@@ -151,7 +163,7 @@ def launch(check, resume, warmup_from=()):
                     sessions.pop("agx").stdin.close()
                     prompted.discard("agx")
                     operator_ready = arm_ready = False
-                    scene_key = None
+                    initial_start_available = False
                     reconnect_at = time.monotonic() + 3
                     print(f"AGX session lost (exit {status}); learner stays up. Reconnecting...", flush=True)
                     continue
@@ -165,6 +177,10 @@ def launch(check, resume, warmup_from=()):
                     raise
                 prompted.add(role)
                 continue
+            if ((role == "agx" and line.startswith(("[agx] episode label ", "[agx] episode labeled;")))
+                    or (role == "learner" and line.startswith("[replay] episode="))):
+                # A key write alone cannot tell us whether AGX accepted s/f.
+                label_confirmed = True
             print(f"[{role}] {line}", flush=True)
             if check and role == "agx" and line == "[agx] dry robot: no controller and no cameras":
                 dry_ready = True
@@ -176,8 +192,7 @@ def launch(check, resume, warmup_from=()):
                 arm_ready = True
                 if "rollout" not in sessions:
                     sessions["rollout"] = ssh_session("rollout", [], SERVER, with_token(rollout_cmd), events)
-            elif role == "agx" and line.startswith(("[agx] waiting for r |", "[agx] waiting for n |")):
-                scene_key = "r" if line.startswith("[agx] waiting for r |") else "n"
+            elif role == "agx" and initial_start_available and line.startswith("[agx] waiting for r |"):
                 operator_ready = True
             elif check and role == "learner" and line == "INSERT_LAUNCH_CHECK_OK":
                 print("PASS: simulated AGX, cameras, HOLD, teach O +1/-1, resume and label.")

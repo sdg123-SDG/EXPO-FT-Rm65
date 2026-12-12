@@ -8,6 +8,7 @@ correction is human, whether or not that episode succeeded.
 """
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
@@ -42,6 +43,22 @@ def save_labeled_replay(sink, number, episode, success):
             time.sleep(1)
     print(f"[replay] episode={number} result={'success' if success else 'failure'} "
           f"saved_steps={total} policy={episode.policy_steps} human={episode.human_steps}", flush=True)
+
+
+def finish_insert_episode(*, sink, client, manager, save_checkpoint, agent, step, success,
+                          device_fault, updates_completed, checkpoint_model):
+    """Acknowledge a single real episode only after all its writes finish."""
+    sink.flush_all()
+    if device_fault:
+        return
+    if checkpoint_model and updates_completed:
+        save_checkpoint(manager, agent, step)
+        manager.wait_until_finished()
+        if manager.latest_step() != step:
+            raise RuntimeError(f"Missing Insert checkpoint at step {step}")
+        logging.info("Saved Insert checkpoint at step %d", step)
+    logging.info("Insert session complete at step %d, updates=%d", step, updates_completed)
+    client._call_operation("finish_episode", {"success": bool(success)})
 
 
 def chronological_indices(size, capacity, insert_index):

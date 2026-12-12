@@ -10,6 +10,7 @@ from real.json_link import JsonArmLink
 _GRIPPER_WRITES = ("set_gripper_position", "set_gripper_pick_on")
 _GRIPPER_REPLIES = ("set_gripper", *_GRIPPER_WRITES)
 _GRIPPER_STATE = ("gripper_state", "get_gripper_state")
+_OPENING_MAX_AGE_S = .100
 _MIXED_GAP_S = 0.020  # RM65_PICO scripts/latest_bridge.py uses one outbound packet per 20 ms slot.
 
 
@@ -30,7 +31,9 @@ class InsertControllerLink(JsonArmLink):
         self._request = None
         self._malformed_replies = 0
         self.gripper_listener = None
-        self._late_opening = False
+        # No request ID in the firmware. None means no read outstanding.
+        # Keep expired reads outstanding until their late reply is drained.
+        self._opening_deadline = None
 
     @contextmanager
     def _send_slot(self, command, timeout_s):
@@ -52,9 +55,19 @@ class InsertControllerLink(JsonArmLink):
         try:
             if deadline is not None and now >= deadline:
                 raise TimeoutError("controller send deadline exceeded")
+            if command == "get_gripper_state":
+                if self._opening_deadline is not None:
+                    raise TimeoutError("gripper query already outstanding")
+                self._opening_deadline = now + _OPENING_MAX_AGE_S
+            elif grip and self._opening_deadline is not None:
+                # A measurement taken before this write cannot drive the
+                # next toggle, even if its reply is less than 100 ms old.
+                self._opening_deadline = float("-inf")
             self._request = command
             yield None if deadline is None else deadline - now
         finally:
+            if self._request == "get_gripper_state" and self._opening_deadline is not None:
+                self._opening_deadline = float("-inf")  # synchronous read failed
             self._request = None
             self._last_packet = time.monotonic()
             if grip:
@@ -79,15 +92,33 @@ class InsertControllerLink(JsonArmLink):
         with self._send_slot(payload.get("command"), timeout_s) as remaining:
             return super().send_stream(payload, timeout_s=remaining)
 
+    def request_gripper_read(self):
+        """Send a single optional probe. Regular controller reads drain the reply."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if (self._request is not None or self._opening_deadline is not None
+                    or time.monotonic() - self._last_grip < _MIXED_GAP_S):
+                return False
+            previous = self._sock.gettimeout()
+            try:
+                self._sock.settimeout(0.0)
+                self._sock.sendall(b'{"command":"get_gripper_state"}\r\n')
+            finally:
+                self._sock.settimeout(previous)
+            self._last_packet = time.monotonic()
+            self._opening_deadline = self._last_packet + _OPENING_MAX_AGE_S
+            return True
+        finally:
+            self._lock.release()
+
     def read_gripper_once(self):
-        """Best-effort measurement on entry to teach. Never poll during control."""
-        if self._late_opening:
-            # No query ID on this stream. Do not overlap an unanswered read.
+        """Synchronous diagnostic only. The teach path uses request_gripper_read."""
+        if self._opening_deadline is not None:
             return None
         try:
-            reply = self.rpc({"command": "get_gripper_state"}, timeout_s=0.1)
+            reply = self.rpc({"command": "get_gripper_state"}, timeout_s=_OPENING_MAX_AGE_S)
         except TimeoutError:
-            self._late_opening = True
             return None  # Some RM65 firmware does not support this query.
         return reply if _valid_opening(reply) else None
 
@@ -124,14 +155,10 @@ class InsertControllerLink(JsonArmLink):
             self._notify_gripper(message)
             return self._request not in _GRIPPER_WRITES or command not in ("set_gripper", self._request)
         if command in _GRIPPER_STATE or message.get("state") in _GRIPPER_STATE:
-            if self._request != "get_gripper_state" or self._late_opening:
-                # A timed-out reading may predate the newest O or policy
-                # command. Drain it without changing the next toggle.
-                self._late_opening = False
-                return True
-            if _valid_opening(message):
+            expiry, self._opening_deadline = self._opening_deadline, None
+            if expiry is not None and time.monotonic() <= expiry and _valid_opening(message):
                 self._notify_gripper(message)
-            return False
+            return self._request != "get_gripper_state"
         return self._request == "get_gripper_state"
 
     def _recover_interleaved_ack(self, raw):

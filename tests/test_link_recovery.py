@@ -131,10 +131,14 @@ class Recovery(unittest.TestCase):
                     self.assertEqual([row["dones"] for row in rows], [False]*4 + [True])
                     self.assertEqual(rows[-1]["rewards"], 1.)
                     self.assertTrue(reader.is_alive())
-                    with self.assertRaisesRegex(agx_robot.RolloutDisconnected, "operator requested exit"):
-                        robot.reset()
+                    with self.assertRaisesRegex(RuntimeError, "does not match"):
+                        robot.acknowledge_saved_episode(False)
+                    self.assertTrue(reader.is_alive())
+                    robot.acknowledge_saved_episode(True)
                     reader.join(2)
                     self.assertFalse(reader.is_alive())
+                    self.assertTrue(robot.episode_closed)
+                    self.assertFalse(robot.clutch or robot.learner_released)
 
     def test_failure_pause_and_transport(self):
         # The server CPU test has no AGX hardware SDK.
@@ -146,15 +150,23 @@ class Recovery(unittest.TestCase):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        threading.Thread(target=agx_robot.serve, args=(robot, listener), daemon=True).start()
+        endpoint = threading.Thread(target=agx_robot.serve, args=(robot, listener), daemon=True)
+        endpoint.start()
         client = InsertClient("127.0.0.1", 0)
         client._ensure_server()
         arm = ArmClient("127.0.0.1", listener.getsockname()[1])
-        threading.Thread(target=serve, args=(arm, "127.0.0.1", client._server.socket.getsockname()[1]),
-                         daemon=True).start()
+        stop_rollout = threading.Event()
+        rollout = threading.Thread(target=serve, args=(arm, "127.0.0.1", client._server.socket.getsockname()[1]),
+                                   kwargs={"stop": stop_rollout}, daemon=True)
+        rollout.start()
         env, _ = client.create_env({})
         try:
             def reset_with_confirmation(*, initial=False, disconnected=False):
+                # Model a separate manual launch for each fault scenario.
+                # A live endpoint cannot rearm the one-shot confirmation.
+                if not initial:
+                    self.assertFalse(robot.initial_scene_pending)
+                    robot.initial_scene_pending = True
                 writes = list(robot.writes)
                 result = []
                 worker = threading.Thread(target=lambda: result.append(client.reset(env)), daemon=True)
@@ -171,10 +183,10 @@ class Recovery(unittest.TestCase):
                 self.assertTrue(robot.waiting_reset)
                 self.assertEqual(writes, robot.writes)
                 self.assertFalse(robot.clutch)
-                robot.on_key("n" if initial else "r")
+                robot.on_key("n")
                 self.assertFalse(robot.ready or robot.clutch)
                 self.assertEqual(writes, robot.writes)
-                robot.on_key("r" if initial else "n")
+                robot.on_key("r")
                 worker.join(5)
                 self.assertEqual(len(result), 1)
                 self.assertFalse(robot.clutch)
@@ -254,9 +266,8 @@ class Recovery(unittest.TestCase):
             self.assertEqual(kind, "human")
             robot.on_key("g")
             client.get_observation(env)
-            self.assertFalse(client.paused or client.motion_enabled)
-            self.assertEqual(client.step(env, [], mode="hold")[1], "hold")
-            client.get_observation(env)
+            self.assertFalse(client.paused)
+            self.assertTrue(client.motion_enabled)
             self.assertEqual(client.step(env, TARGET)[1], "policy")
             robot.on_key("g")
             client.get_observation(env)
@@ -341,7 +352,13 @@ class Recovery(unittest.TestCase):
             self.assertTrue(client.device_fault)
             reset_with_confirmation(disconnected=True)
         finally:
+            stop_rollout.set()
+            robot.close()
             client.close()
+            rollout.join(3)
+            endpoint.join(3)
+            listener.close()
+            self.assertFalse(rollout.is_alive() or endpoint.is_alive())
 
     def test_pending_failure_survives_agx_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
